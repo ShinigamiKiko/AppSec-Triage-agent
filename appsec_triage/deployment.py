@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
 log = logging.getLogger(__name__)
-
-DEFAULT_PATH = Path("configs/deployment.yaml")
 
 
 @dataclass(slots=True)
@@ -18,6 +18,7 @@ class PlatformRule:
     rule: str
     requires: str
     why: str
+    sast: bool = False
 
 
 @dataclass(slots=True)
@@ -42,6 +43,10 @@ class OutOfScopeComponent:
     present_at: str | None = None
     """Where the repository names it (`composer.lock:812 ("laravel/framework")`), "" when it
     does not, None while no repository was read."""
+    markers_reopen: bool = False
+    """A marker found in the code means the service does use the component (its own TLS
+    listener, say), so the CVE is analysed normally instead of closed. Without it a
+    marker is reported as an anti-pattern next to the closure (SSH)."""
 
     @property
     def per_repository(self) -> bool:
@@ -71,10 +76,13 @@ class PhpImageFact:
 class DeploymentContext:
     enabled: bool = False
     description: str = ""
+    config_path: str | None = None
+    config_sha256: str | None = None
     facts: dict[str, bool] = field(default_factory=dict)
     platform_handles: list[PlatformRule] = field(default_factory=list)
     out_of_scope: list[OutOfScopeComponent] = field(default_factory=list)
     php_images: list[PhpImageFact] = field(default_factory=list)
+    runtime_platform: dict[str, str] = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -106,13 +114,36 @@ class DeploymentContext:
                 lines.append(f"{component.id}: нет — CVE только про него закрываются")
         return lines
 
-    def handled_by_platform(self, rule_id: str | None) -> PlatformRule | None:
-        """The entry covering this rule, if its supporting fact is actually set."""
+    def handled_by_platform(self, rule_id: str | None, *, sast: bool = False) -> PlatformRule | None:
+        """Find the active rule. SAST uses exact IDs for platform-owned checks."""
         if not rule_id or not self.enabled:
             return None
+        rule_id = rule_id.lower()
         for entry in self.platform_handles:
-            if entry.rule.lower() in rule_id.lower() and self.facts.get(entry.requires) is True:
+            if entry.sast != sast or self.facts.get(entry.requires) is not True:
+                continue
+            pattern = entry.rule.lower()
+            if (pattern == rule_id if sast else pattern in rule_id):
                 return entry
+        return None
+
+    def local_configuration(self, file_path: str, rule_id: str | None) -> PlatformRule | None:
+        """Identify configuration excluded by the deployment contract."""
+        if not self.enabled or not file_path:
+            return None
+        path = PurePosixPath(file_path.replace("\\", "/").lower())
+        name_parts = re.split(r"[._-]", path.stem)
+        rule_parts = re.split(r"[./:]", (rule_id or "").lower())
+        if self.facts.get("repository_compose_is_local") is True and path.suffix in {".yml", ".yaml"}:
+            if "compose" in name_parts or any(part in {"docker-compose", "docker_compose"} for part in rule_parts):
+                return PlatformRule(file_path, "repository_compose_is_local",
+                                    "файлы Docker Compose в репозитории используются только локально")
+        if self.facts.get("repository_nginx_is_local") is True:
+            config_name = path.suffix in {"", ".conf", ".inc", ".template", ".tmpl", ".j2"}
+            nginx_path = "nginx" in name_parts or "nginx" in path.parts[:-1]
+            if config_name and (nginx_path or "nginx" in rule_parts):
+                return PlatformRule(file_path, "repository_nginx_is_local",
+                                    "конфиги Nginx в репозитории локальные, production Nginx настраивается вне репозитория")
         return None
 
     def render(self) -> str:
@@ -128,6 +159,10 @@ class DeploymentContext:
         stated = [name for name, value in self.facts.items() if value is True]
         if stated:
             lines += ["Confirmed about the environment:", *(f"- {name.replace('_', ' ')}" for name in stated), ""]
+        if self.runtime_platform:
+            platform = "/".join(value for value in
+                                 (self.runtime_platform.get("os"), self.runtime_platform.get("arch")) if value)
+            lines += [f"Confirmed runtime platform: {platform}", ""]
         read = [c for c in self.out_of_scope if c.per_repository and c.present_at is not None]
         if read:
             lines += ["Read from this repository's manifests:",
@@ -150,19 +185,31 @@ class DeploymentContext:
         return "\n".join(lines)
 
 
-def load(path: Path | None = None) -> DeploymentContext:
-    path = Path(path or DEFAULT_PATH)
+def load(path: Path | str | None = None) -> DeploymentContext:
+    """Load an explicitly selected deployment contract."""
+    if path is None:
+        return DeploymentContext()
+    path = Path(path).expanduser()
     if not path.is_file():
-        return DeploymentContext()
+        log.warning("deployment context %s does not exist — deployment facts unavailable", path)
+        return DeploymentContext(config_path=str(path.resolve()))
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        data = yaml.safe_load(raw.decode("utf-8")) or {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
         log.warning("cannot read %s: %s — deployment context unavailable", path, exc)
-        return DeploymentContext()
+        return DeploymentContext(config_path=str(path.resolve()))
 
     facts = {k: v for k, v in (data.get("facts") or {}).items() if isinstance(v, bool)}
+    runtime_platform = {
+        str(k).lower(): str(v).strip().lower()
+        for k, v in (data.get("runtime_platform") or {}).items()
+        if str(k).lower() in {"os", "arch"} and str(v).strip()
+    }
     handles = [
-        PlatformRule(rule=str(e["rule"]), requires=str(e.get("requires", "")), why=str(e.get("why", "")))
+        PlatformRule(rule=str(e["rule"]), requires=str(e.get("requires", "")), why=str(e.get("why", "")),
+                     sast=e.get("sast") is True)
         for e in (data.get("platform_handles") or [])
         if isinstance(e, dict) and e.get("rule")
     ]
@@ -173,6 +220,7 @@ def load(path: Path | None = None) -> DeploymentContext:
             keywords=[str(k) for k in (e.get("keywords") or []) if str(k).strip()],
             markers=[str(m) for m in (e.get("markers") or []) if str(m).strip()],
             owner=str(e.get("owner") or "platform-security"),
+            markers_reopen=e.get("markers_reopen") is True,
             present_files=[str(f) for f in ((e.get("present_if") or {}).get("files") or []) if str(f).strip()],
             present_contains=[str(m) for m in ((e.get("present_if") or {}).get("contains") or [])
                               if str(m).strip()],
@@ -198,8 +246,11 @@ def load(path: Path | None = None) -> DeploymentContext:
     return DeploymentContext(
         enabled=bool(data.get("enabled", False)),
         description=str(data.get("description") or ""),
+        config_path=str(path.resolve()),
+        config_sha256=digest,
         facts=facts,
         platform_handles=handles,
         out_of_scope=out_of_scope,
         php_images=php_images,
+        runtime_platform=runtime_platform,
     )

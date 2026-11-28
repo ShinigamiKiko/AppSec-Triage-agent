@@ -18,9 +18,9 @@ def cmd_scanners(_: argparse.Namespace) -> int:
 def cmd_providers(_: argparse.Namespace) -> int:
     for name in list_providers():
         try:
-            cfg = load_provider_config(name)
-            key = "no key needed" if cfg.kind == "ollama" else ("key set" if cfg.api_key else "KEY MISSING")
-            print(f"{name:<10} kind={cfg.kind:<9} model={cfg.model:<28} json={cfg.json_mode:<14} {key}")
+            cfg = load_provider_config()
+            key = "key set" if cfg.api_key else "no key configured"
+            print(f"{name:<10} model={cfg.model:<28} endpoint={cfg.base_url} json={cfg.json_mode:<14} {key}")
         except ConfigError as exc: print(f"{name:<10} unavailable: {exc}")
     return 0
 

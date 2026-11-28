@@ -16,7 +16,7 @@ class Calibration:
 
     @property
     def band(self) -> str:
-        if self.score >= 0.75:
+        if self.score >= 0.85:
             return "high"
         return "medium" if self.score >= 0.5 else "low"
 
@@ -49,6 +49,21 @@ def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, override
         elif pkg.trace:
             score += 0.05
             reasons.append("the scanner supplied a source-to-sink trace")
+    elif verdict.verdict is VerdictLabel.false_positive:
+        specific = bool(verdict.vulnerable_symbol) or any(
+            step.grounded and str(getattr(step.role, "value", step.role)) in {"sink", "sanitizer"}
+            for step in verdict.dataflow
+        )
+        if specific:
+            score += 0.2
+            reasons.append("the closure identifies an exact sink, route or sanitizer")
+        resolver = bool(pkg.symbol_context) or any(
+            fact.startswith(("lsp_find", "lsp_definition", "lsp_references", "lsp_callers"))
+            for fact in pkg.code_facts
+        )
+        if resolver:
+            score += 0.1
+            reasons.append("LSP or framework resolver confirmed the path")
 
     if finding.corroborated_by:
         score += 0.1
@@ -86,14 +101,14 @@ def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, override
 
 _CLOSURE_STRENGTH = {
     "version_unaffected": 0.95,
-    "not_applicable": 0.90,
-    "wrong_receiver": 0.85,
-    "not_reached": 0.80,
-    "condition_absent": 0.75,
-    "not_shipped": 0.70,
-    "test_only_import": 0.70,
-    "unused": 0.60,
-    "not_called": 0.60,
+    "not_applicable": 0.95,
+    "wrong_receiver": 0.90,
+    "not_reached": 0.90,
+    "condition_absent": 0.85,
+    "not_shipped": 0.90,
+    "test_only_import": 0.85,
+    "unused": 0.85,
+    "not_called": 0.85,
     "infrastructure": 0.60,
 }
 

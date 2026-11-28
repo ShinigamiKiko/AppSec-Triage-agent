@@ -25,7 +25,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         print("error: --record needs --http-cassette <dir>", file=sys.stderr)
         return 2
     try:
-        results = run_bench(corpus=Path(args.corpus), providers=args.providers or [cfg.provider], cfg=cfg, out_dir=Path(args.out), limit=args.limit, progress=progress, source_roots=[Path(r) for r in args.source_root], no_lsp=args.no_lsp, resolve_symbols=args.resolve_symbols, scan_dir=args.scan_dir)
+        results = run_bench(corpus=Path(args.corpus), cfg=cfg, out_dir=Path(args.out), limit=args.limit, progress=progress, source_roots=[Path(r) for r in args.source_root], no_lsp=args.no_lsp, resolve_symbols=args.resolve_symbols, scan_dir=args.scan_dir)
     except BenchSetupError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

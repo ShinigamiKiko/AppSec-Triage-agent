@@ -2,8 +2,8 @@
 
 ## Stack
 
-- Symfony applications (HttpFoundation, Doctrine, Messenger, Serializer). Laravel,
-  Laminas and other PHP frameworks are not used.
+- Detect Symfony, Laravel, Laminas and other frameworks from this repository's
+  Composer manifests and source. Do not infer that a framework is absent.
 - Request input often reaches a controller as a DTO filled by a ParamConverter or
   the Serializer: follow the DTO back to the request, the taint scanner cannot.
 

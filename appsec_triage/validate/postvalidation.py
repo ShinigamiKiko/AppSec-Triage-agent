@@ -9,12 +9,20 @@ from difflib import SequenceMatcher
 from ..calibration import DATAFLOW_CLEARABLE_SIGNALS, calibrate
 from ..config import PostValidationConfig
 from ..consequence import weight as consequence_weight
-from ..models import EvidenceClass, EvidencePackage, Finding, Verdict, VerdictLabel
+from ..models import EvidenceClass, EvidencePackage, Finding, Severity, Verdict, VerdictLabel
 
 _WS = re.compile(r"\s+")
 _LINE_GUTTER = re.compile(r"^[ \t]*\d+[ \t]*\|[ \t]?", re.MULTILINE)
 
 AUTO_APPLY_CONFIDENCE = 0.86
+FP_CLOSURE_CONFIDENCE = 0.90
+LOWER_SEVERITY_FP_CONFIDENCE = 0.80
+
+_INPUT_DATAFLOW_CWES = {
+    "CWE-22", "CWE-23", "CWE-77", "CWE-78", "CWE-79", "CWE-88", "CWE-89", "CWE-90",
+    "CWE-91", "CWE-94", "CWE-95", "CWE-98", "CWE-434", "CWE-502", "CWE-601", "CWE-611",
+    "CWE-639", "CWE-643", "CWE-917", "CWE-918", "CWE-943", "CWE-1236",
+}
 
 
 _ARGUES_FALSE_POSITIVE = re.compile(
@@ -82,28 +90,24 @@ def govulncheck_baseline(finding: Finding) -> Verdict:
 
 
 def check_deployment_mismatch(finding: Finding, pkg: EvidencePackage,
-                              advisory_text: str = "", advisory_subject: str = "") -> str | None:
-    """Return FP reason for advisory preconditions impossible in this deployment.
+                              advisory_text: str = "", advisory_subject: str = "",
+                              deployment=None) -> str | None:
+    """Return FP reason for advisory preconditions impossible in this build.
 
-    `advisory_text` is the advisory the dependency chain fetched; `advisory_subject` its
-    summary and the packages and symbols it names. The scanner's own title is often too
-    short to name the component ("Misuse of ServerConfig.PublicKeyCallback ... in
-    golang.org/x/crypto" never says SSH); the vulnerable package path does
-    (golang.org/x/crypto/ssh).
+    Only a precondition the build itself rules out closes here: CGO_ENABLED=0 in the
+    Dockerfile against an advisory that needs cgo.
 
-    A component the platform does not run is looked for in what the advisory is about —
-    its title, summary, packages — not anywhere in its text: an Immutable.js DoS names
-    the "kernel OOM-kill" among its effects, a PostCSS file read lists "SSH keys" among
-    what it can read, and both were closed as kernel and SSH advisories.
+    Kernel, SSH, LDAP and incoming TLS are deliberately not closed here by a word in
+    the title or the advisory. Words match too much: "syscall" is also the Go
+    standard-library package compiled into the binary (GO-2022-0493), "kernel" is
+    also semantic-kernel and Jupyter, an Immutable.js DoS names the "kernel OOM-kill"
+    among its effects, a PostCSS file read lists "SSH keys" among what it can read.
+    Those platform facts are `out_of_scope_components` in configs/deployment.yaml:
+    the dependency chain puts them to the model (sca/components.py) and accepts the
+    closure only with a verbatim advisory quote tying the flaw to the component.
+    `advisory_subject` and `deployment` stay in the signature for the callers.
     """
-    from ..testpaths import is_local_environment
-
-    location = finding.code_context.file_path or ""
-    if is_local_environment(location):
-        return (
-            f"{location} is a docker-compose file: it describes a local development environment, "
-            "not the production deployment. The finding does not apply to the running application."
-        )
+    del advisory_subject, deployment
     advisory = finding.raw.get("advisory", {})
     details = "\n".join(
         text
@@ -118,52 +122,6 @@ def check_deployment_mismatch(finding: Finding, pkg: EvidencePackage,
     )
     if not details:
         return None
-    subject = "\n".join(
-        text
-        for text in (
-            str(advisory.get("summary", "")),
-            advisory_subject,
-            finding.title or "",
-            finding.dependency.package if finding.dependency else "",
-        )
-        if text
-    )
-
-    if re.search(r"\b(?:kernel|syscall|sys\.call|kmod)\b", subject, re.IGNORECASE):
-        return (
-            "Advisory describes kernel-level behavior; application code cannot modify the kernel. "
-            "The vulnerability does not apply to this application."
-        )
-
-    if re.search(r"\bssh\b|\bsshd\b", subject, re.IGNORECASE):
-        return (
-            "Advisory describes SSH behavior; SSH is not part of the application deployment. "
-            "The vulnerability does not apply to this application."
-        )
-
-    if re.search(r"\bldap\b|\bgo-ntlmssp\b", subject, re.IGNORECASE):
-        return (
-            "Advisory describes LDAP behavior; LDAP is not part of the application deployment. "
-            "The vulnerability does not apply to this application."
-        )
-
-    if re.search(r"\bftp\b", subject, re.IGNORECASE):
-        return (
-            "Advisory describes FTP behavior; FTP is not part of the application deployment. "
-            "The vulnerability does not apply to this application."
-        )
-
-    if re.search(r"\b(?:nfs|smb|cifs)\b", subject, re.IGNORECASE):
-        return (
-            "Advisory describes network file-sharing behavior; legacy file-sharing is not part of the application "
-            "deployment. The vulnerability does not apply to this application."
-        )
-
-    if re.search(r"\bWindows\b", subject) and not re.search(r"\bcross[- ]platform\b", details, re.IGNORECASE):
-        return (
-            "Advisory describes Windows behavior; Windows is not a supported deployment platform. "
-            "The vulnerability does not apply to this application."
-        )
 
     evidence_text = "\n".join(pkg.evidence_blocks + pkg.context_notes)
     if "CGO_ENABLED=0" in evidence_text and re.search(
@@ -174,15 +132,6 @@ def check_deployment_mismatch(finding: Finding, pkg: EvidencePackage,
         return (
             "Advisory requires CGO; CGO disabled in build (Dockerfile: CGO_ENABLED=0). "
             "The vulnerability does not apply to this build configuration."
-        )
-
-    if (
-        re.search(r"\bTLS.*(?:server|handshake)\b|\bserver.*TLS\b", details, re.IGNORECASE)
-        and not re.search(r"\bclient\b", details, re.IGNORECASE)
-    ):
-        return (
-            "Advisory describes server-side TLS incoming behavior; TLS is terminated at the ingress "
-            "and the application receives plaintext. The vulnerability does not apply."
         )
 
     return None
@@ -271,19 +220,76 @@ def stated_confidence(result: Verdict) -> float:
             else result.confidence)
 
 
-def apply_confidence_policy(result: Verdict, overrides: list[str]) -> Verdict:
-    """Apply a verdict without a person only when the model itself is above the threshold.
+def _specific_closure_path(result: Verdict, pkg: EvidencePackage) -> bool:
+    if pkg.dependency is not None:
+        return True
+    if result.vulnerable_symbol and result.vulnerable_symbol.name:
+        return True
+    return any(
+        step.grounded and str(getattr(step.role, "value", step.role)) in {"sink", "sanitizer"}
+        for step in result.dataflow
+    )
 
-    The model's own number decides, for code findings and dependencies alike. The
-    measured score is the floor under it, not the gate: a verdict it rates low has
-    already been turned into `unknown` before this runs.
+
+def _resolver_verified(pkg: EvidencePackage) -> bool:
+    if pkg.symbol_context:
+        return True
+    if any(fact.startswith(("lsp_find", "lsp_definition", "lsp_references", "lsp_callers"))
+           for fact in pkg.code_facts):
+        return True
+    return bool(pkg.reachability and pkg.repository_code_collected)
+
+
+def _fp_confidence_threshold(finding: Finding, advisory_cvss_score: float | None) -> float:
+    if finding.dependency is not None:
+        scores = [score for score in (finding.dependency.cvss_score, advisory_cvss_score) if score is not None]
+        if scores and max(scores) < 6.0:
+            return LOWER_SEVERITY_FP_CONFIDENCE
+    elif finding.kind in ("weakness", "misconfiguration") and finding.severity in (
+        Severity.medium, Severity.low, Severity.info,
+    ):
+        return LOWER_SEVERITY_FP_CONFIDENCE
+    return FP_CLOSURE_CONFIDENCE
+
+
+def _closure_gate_failure(result: Verdict, pkg: EvidencePackage, min_confidence: float) -> str:
+    if result.confidence < min_confidence:
+        return f"evidence confidence {result.confidence:.2f} is below {min_confidence:.2f}"
+    grounded = [quote for quote in result.evidence if quote.grounded]
+    if len(grounded) < 2:
+        return "fewer than two independent grounded evidence quotes"
+    opposing = [signal.name for signal in pkg.heuristic_signals if signal.direction == "toward_confirmed"]
+    if opposing:
+        return "contradictory deterministic signals: " + ", ".join(opposing)
+    if not _specific_closure_path(result, pkg):
+        return "no exact sink, route or sanitizer was identified"
+    if not _resolver_verified(pkg):
+        return "neither LSP nor framework resolver confirmed the path"
+    return ""
+
+
+def apply_confidence_policy(
+    result: Verdict, overrides: list[str], pkg: EvidencePackage, *, min_fp_confidence: float = FP_CLOSURE_CONFIDENCE,
+) -> Verdict:
+    """Apply confirmed and resolver-backed closure verdicts when evidence clears their threshold.
+
+    Unknown and unproven closures stay with a person. The model's own number alone
+    is never sufficient for either direction.
     """
     stated = stated_confidence(result)
     if result.verdict is VerdictLabel.unknown:
         if not result.requires_human_review:
             result = result.model_copy(update={"requires_human_review": True})
             overrides.append("confidence_policy: unknown verdict requires human review")
-    elif stated > AUTO_APPLY_CONFIDENCE:
+    elif result.verdict is VerdictLabel.false_positive:
+        if failure := _closure_gate_failure(result, pkg, min_fp_confidence):
+            overrides.append(f"unproven_closure: {failure}")
+            result = _to_unknown(result, EvidenceClass.insufficient_context)
+            result = result.model_copy(update={"blocking_question": failure})
+        elif result.requires_human_review:
+            result = result.model_copy(update={"requires_human_review": False})
+            overrides.append("closure_policy: resolver-backed evidence clears the automatic-closure gate")
+    elif stated > AUTO_APPLY_CONFIDENCE and result.confidence_band == "high":
         if result.requires_human_review:
             result = result.model_copy(update={"requires_human_review": False})
             overrides.append(
@@ -293,8 +299,8 @@ def apply_confidence_policy(result: Verdict, overrides: list[str]) -> Verdict:
     elif not result.requires_human_review:
         result = result.model_copy(update={"requires_human_review": True})
         overrides.append(
-            f"confidence_policy: model confidence {stated:.2f} is not above "
-            f"the {AUTO_APPLY_CONFIDENCE:.2f} auto-apply threshold"
+            f"confidence_policy: model confidence {stated:.2f} and measured band "
+            f"{result.confidence_band} do not both clear the auto-apply threshold"
         )
     return result
 
@@ -404,11 +410,33 @@ def cap_unproven_call(result: Verdict, sca, overrides: list[str]) -> Verdict:
     )
 
 
+def _missing_input_endpoint(result: Verdict, finding: Finding) -> str:
+    if (result.verdict is not VerdictLabel.confirmed or finding.dependency is not None
+            or (finding.cwe or "").upper() not in _INPUT_DATAFLOW_CWES
+            or result.evidence_class is not EvidenceClass.exploitable_dataflow):
+        return ""
+    for role in ("source", "sink"):
+        model_endpoint = any(
+            str(getattr(step.role, "value", step.role)) == role and step.grounded and step.tainted
+            and bool(step.code or step.location)
+            for step in result.dataflow
+        )
+        scanner_endpoint = any(
+            step.role == role and bool(step.file_path) and step.line is not None
+            for step in finding.trace
+        )
+        if not model_endpoint and not scanner_endpoint:
+            return role
+    return ""
+
+
 def validate(
     verdict: Verdict,
     pkg: EvidencePackage,
     finding: Finding,
     cfg: PostValidationConfig,
+    *,
+    advisory_cvss_score: float | None = None,
 ) -> ValidationOutcome:
     if not cfg.enabled:
         return ValidationOutcome(verdict, [])
@@ -447,6 +475,23 @@ def validate(
                 f"{len(grounded)} verified quote(s) remain"
             )
             result = result.model_copy(update={"evidence": grounded})
+
+        if result.verdict is VerdictLabel.false_positive and grounded:
+            search_only = all("search_code" in quote.quote for quote in grounded)
+            if search_only and any("INCOMPLETE" in quote.quote for quote in grounded):
+                overrides.append("incomplete_search: an incomplete negative search cannot close a finding")
+                result = _to_unknown(result, EvidenceClass.insufficient_context)
+        if result.verdict is VerdictLabel.confirmed and finding.dependency is None and grounded:
+            source_material = "\n".join([
+                pkg.code_context or "",
+                *pkg.trace,
+                *pkg.symbol_context,
+                *pkg.evidence_blocks,
+                *pkg.code_facts,
+            ])
+            if not any(quote_is_grounded(quote.quote, source_material, 1.0) for quote in grounded):
+                overrides.append("no_source_evidence: confirmation cites only descriptions or derived signals")
+                result = _to_unknown(result, EvidenceClass.insufficient_context)
 
     if result.dataflow:
         checked = []
@@ -508,6 +553,14 @@ def validate(
             "as not attacker-controlled"
         )
         result = _to_unknown(result)
+
+    if missing_endpoint := _missing_input_endpoint(result, finding):
+        overrides.append(f"unproven_dataflow: no grounded attacker-controlled {missing_endpoint} was established")
+        result = _to_unknown(result, EvidenceClass.insufficient_context)
+        result = result.model_copy(update={
+            "missing_information": [*result.missing_information, f"grounded dataflow {missing_endpoint}"],
+            "blocking_question": f"Which exact repository line is the attacker-controlled {missing_endpoint}?",
+        })
 
     strong = {s.name for s in pkg.heuristic_signals if s.direction == "toward_confirmed" and s.weight >= 0.7}
     if pkg.lsp_resolved_clean:
@@ -579,6 +632,9 @@ def validate(
     result = result.model_copy(
         update={
             "self_reported_confidence": result.confidence,
+            "model_confidence": result.confidence,
+            "evidence_confidence": cal.score,
+            "decision_confidence": cal.score,
             "confidence": cal.score,
             "confidence_band": cal.band,
             "confidence_rationale": _merge_rationale(result.confidence_rationale, result.confidence, cal),
@@ -596,7 +652,9 @@ def validate(
         overrides.append("escalated: unknown always requires human review")
         result = result.model_copy(update={"requires_human_review": True})
 
-    result = apply_confidence_policy(result, overrides)
+    result = apply_confidence_policy(
+        result, overrides, pkg, min_fp_confidence=_fp_confidence_threshold(finding, advisory_cvss_score),
+    )
 
     if (
         cfg.escalate_severities
@@ -795,10 +853,9 @@ def settle_dependency_review(result: Verdict, finding: Finding, sca, overrides: 
     """Who has to look at a model-decided dependency verdict.
 
     A confirmed finding with a fix is a patch task; only a high-priority one on a
-    critical/high advisory keeps a person in the loop. A false positive closes on
-    its own only when the model itself is sure of it — its stated confidence above
-    AUTO_APPLY_CONFIDENCE; otherwise it goes to a person as a proposed closure.
-    `unknown` always needs a person.
+    critical/high advisory keeps a person in the loop. A false positive closes
+    automatically only after the resolver-backed evidence gate; weaker or
+    contradictory evidence becomes `unknown`. `unknown` always needs a person.
     """
     if sca is None:
         return result
@@ -812,15 +869,18 @@ def settle_dependency_review(result: Verdict, finding: Finding, sca, overrides: 
     if result.verdict is VerdictLabel.confirmed and not has_fix:
         wants_person = wants_person or priority in ("critical", "high", "medium")
     stated = stated_confidence(result)
-    unsure_closure = result.verdict is VerdictLabel.false_positive and stated <= AUTO_APPLY_CONFIDENCE
-    wants_person = wants_person or unsure_closure
+    if result.verdict is VerdictLabel.confirmed and (
+        stated <= AUTO_APPLY_CONFIDENCE or result.confidence_band != "high"
+    ):
+        wants_person = True
+    proposed_closure = result.verdict is VerdictLabel.false_positive and result.requires_human_review
+    wants_person = wants_person or proposed_closure
     if result.requires_human_review != wants_person:
         overrides.append(
             f"dependency_review: {'a person looks at it' if wants_person else 'no person needed'} — "
             f"verdict {result.verdict.value}, priority {priority}, advisory severity {severity or 'unknown'}"
             + ("" if has_fix or result.verdict is not VerdictLabel.confirmed else ", no published fix")
-            + (f", model confidence {stated:.2f}"
-               f" {'not above' if unsure_closure else 'above'} {AUTO_APPLY_CONFIDENCE:.2f}"
+            + (f", model-proposed closure requires review (stated confidence {stated:.2f})"
                if result.verdict is VerdictLabel.false_positive else ""))
         result = result.model_copy(update={"requires_human_review": wants_person})
     return result

@@ -8,14 +8,14 @@ appsec-triage:
     APPSEC_ECOSYSTEMS: "composer"
     GOMODCACHE: "$CI_PROJECT_DIR/.go/pkg/mod"
     COMPOSER_NO_AUDIT: "1"
+    # Set LLM_MODEL, LLM_BASE_URL and masked LLM_API_KEY in CI/CD variables.
   before_script:
-    - ./build.sh
-    - if [ -f composer.lock ] && [ ! -d vendor ]; then composer install --no-dev --no-interaction --no-progress --no-scripts --no-plugins --ignore-platform-reqs --prefer-dist; fi
-    - if [ -f package-lock.json ] && [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
-    - if [ -f yarn.lock ] && [ ! -d node_modules ]; then yarn install --frozen-lockfile; fi
-    - if [ -f go.sum ] && [ ! -d "$GOMODCACHE/cache/download" ]; then go mod download; fi
+    - if [ -f composer.lock ]; then composer install --no-dev --no-interaction --no-progress --no-scripts --no-plugins --ignore-platform-reqs --prefer-dist; fi
+    - if [ -f package-lock.json ]; then npm ci --ignore-scripts --no-audit --no-fund; fi
+    - if [ -f yarn.lock ]; then yarn install --frozen-lockfile --ignore-scripts; fi
+    - if [ -f go.sum ]; then go mod download; fi
   script:
-    - appsec-triage run "$CI_PROJECT_DIR" -p deepseek -o "$CI_PROJECT_DIR/appsec-out" --fail-on confirmed
+    - appsec-triage run "$CI_PROJECT_DIR" -o "$CI_PROJECT_DIR/appsec-out" --business-logic-audit --fail-on review
   artifacts:
     when: always
     paths: [appsec-out/]

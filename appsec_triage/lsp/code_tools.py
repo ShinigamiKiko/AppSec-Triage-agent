@@ -220,7 +220,7 @@ class CodeTools:
                     break
             if len(rows) >= _MAX_LISTED:
                 break
-        skipped = (f"\nв тестовых и docker-compose файлах ещё {tests} совпадений — не продакшен, пропущены"
+        skipped = (f"\nв тестовых файлах ещё {tests} совпадений — вне production-scope, пропущены"
                    if tests else "")
         if not rows:
             return f"«{pattern}»: в коде и конфигурации проекта не найдено{skipped}"
@@ -567,7 +567,7 @@ def reading_tools(function_tool) -> list[dict]:
                       ["path", "line"]),
         function_tool("search_code",
                       "Literal substring search across the project's own code and configuration (tests, "
-                      "docker-compose and installed packages left out): a setting, a string, a call.",
+                      "installed packages left out): a setting, a string, a call.",
                       {"pattern": {"type": "string", "description": "Plain substring, not a regular expression."}},
                       ["pattern"]),
     ]

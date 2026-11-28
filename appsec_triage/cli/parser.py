@@ -10,14 +10,23 @@ from .commands import bench, misc, reports, scan, triage
 
 
 def _triage_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("-p", "--provider", help="provider profile name (configs/providers/<name>.yaml)")
     p.add_argument("-o", "--out", default="out")
     p.add_argument("--prompt-pack", dest="prompt_pack")
     p.add_argument("--config", type=Path)
+    p.add_argument("--deployment-config", type=Path,
+                   help="deployment contract for this job; omitted means unknown environment facts")
     p.add_argument("--workers", type=int)
     p.add_argument("--parallel-llm", type=int, default=None, metavar="N",
                    help="independent tool calls per finding at once "
                         "(default from pipeline.yaml; 1 = sequential)")
+    p.add_argument("--business-logic-audit", dest="business_logic_audit", action="store_true", default=None,
+                   help="audit IDOR, authorization, and weak hashing in a separate Business Logic report block")
+    p.add_argument("--idor-audit", dest="idor_audit", action="store_true", default=None,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-idor-audit", dest="idor_audit", action="store_false", default=None,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--business-logic-limit", "--idor-limit", dest="idor_limit", type=int, default=None, metavar="N",
+                   help="maximum endpoints covered by --business-logic-audit")
     p.add_argument("--limit", type=int)
     p.add_argument("--govulncheck", dest="govulncheck", type=Path)
     p.add_argument("--resolve-symbols", dest="resolve_symbols", action="store_true")
@@ -28,6 +37,8 @@ def _triage_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fail-on", choices=["none", "confirmed", "review"], default="none")
     p.add_argument("--no-preflight", action="store_true",
                    help="skip the provider check before the run (offline tests only)")
+    p.add_argument("--allow-partial", action="store_true",
+                   help="write a degraded report despite scanner, SCA, LSP or model failures; never a clean CI result")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,11 +49,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("triage", help="triage a findings file or directory")
     t.add_argument("input"); _triage_options(t)
-    t.add_argument("--reuse"); t.add_argument("--redo")
     t.add_argument("--source-root", action="append", default=[]); t.add_argument("--lsp-config", type=Path)
+    t.add_argument("--dependency-manifest-root", type=Path,
+                   help="original checkout for dependency manifests and lockfiles when --source-root is a prepared copy")
     t.add_argument("--scan-dir", type=Path); t.set_defaults(func=triage.cmd_triage)
-    b = sub.add_parser("bench", help="score providers against a labelled corpus")
-    b.add_argument("corpus"); b.add_argument("-p", "--providers", nargs="+"); b.add_argument("-o", "--out", default="out/bench")
+    b = sub.add_parser("bench", help="score the configured model against a labelled corpus")
+    b.add_argument("corpus"); b.add_argument("-o", "--out", default="out/bench")
     b.add_argument("--config", type=Path); b.add_argument("--limit", type=int); b.add_argument("--source-root", action="append", default=[]); b.add_argument("--no-lsp", action="store_true")
     b.add_argument("--resolve-symbols", dest="resolve_symbols", action="store_true")
     b.add_argument("--no-resolve-symbols", dest="resolve_symbols", action="store_false")

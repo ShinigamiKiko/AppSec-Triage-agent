@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import DependencyInfo
+from ..sca.advisories import cvss_base_score
 
 _LABELLED = {
     "package": re.compile(r"^\s*(?:Package|Artifact|Component)\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE),
@@ -79,6 +80,17 @@ def parse(text: str, properties: dict[str, Any] | None = None) -> DependencyInfo
     reachability = props.get("reachability")
     call_site = props.get("callSite")
     call_line = props.get("callLine")
+    distribution = next((str(props.get(k)).strip() for k in ("distribution", "distro", "os_name")
+                         if props.get(k)), None)
+    distribution_status = next((str(props.get(k)).strip() for k in
+                                ("distribution_status", "distro_status", "vendor_status")
+                                if props.get(k)), None)
+    if distribution_status is None:
+        candidate_status = str(props.get("status") or "").strip()
+        if candidate_status.lower() in {
+                "no-dsa", "unimportant", "ignored", "negligible", "not-affected",
+                "fixed", "released", "needed", "end-of-life"}:
+            distribution_status = candidate_status
 
     for value in props.values():
         if isinstance(value, str) and (m := _PURL.search(value)):
@@ -120,6 +132,10 @@ def parse(text: str, properties: dict[str, Any] | None = None) -> DependencyInfo
         reachability=reachability if isinstance(reachability, str) else None,
         call_site=call_site if isinstance(call_site, str) else None,
         call_line=call_line if isinstance(call_line, str) else None,
+        distribution=distribution,
+        distribution_status=distribution_status,
+        cvss_score=max((score for key in ("cvss_score", "cvssScore", "cvss", "security-severity")
+                        if (score := cvss_base_score(props.get(key))) is not None), default=None),
     )
 
 

@@ -19,7 +19,8 @@ if TYPE_CHECKING:
 DATAFLOW_CWES = {
     "CWE-78", "CWE-77", "CWE-88", "CWE-89", "CWE-90", "CWE-91", "CWE-95", "CWE-98",
     "CWE-79", "CWE-22", "CWE-23", "CWE-434", "CWE-502", "CWE-611", "CWE-643",
-    "CWE-918", "CWE-917", "CWE-943", "CWE-1236",
+    "CWE-918", "CWE-917", "CWE-943", "CWE-1236", "CWE-639", "CWE-862", "CWE-863",
+    "CWE-287", "CWE-327", "CWE-328", "CWE-916", "CWE-601",
 }
 
 
@@ -127,8 +128,8 @@ def build(
                 HeuristicSignal(
                     name="reachable_from_entrypoint",
                     detail="a caller registers this code as a route or endpoint",
-                    direction="toward_confirmed",
-                    weight=0.6,
+                    direction="neutral",
+                    weight=0.0,
                 )
             )
         elif symbols.callers_all_non_production:
@@ -146,7 +147,7 @@ def build(
             reachability = "callers found, none of them an entry point one hop away"
 
     if routes is not None and routes.usable:
-        reachability, route_signal = _route_reachability(routes, finding, reachability)
+        reachability, route_signal = _route_reachability(routes, finding, reachability, symbols)
         if route_signal is not None:
             signals.append(route_signal)
 
@@ -196,24 +197,43 @@ def _trim_trace(trace: list, limit: int) -> tuple[list, int]:
     return [*trace[:head], None, *trace[-tail:]], len(trace) - limit
 
 
-def _route_reachability(routes, finding, existing: str | None):
+def _route_reachability(routes, finding, existing: str | None, symbols: SymbolContext | None = None):
     """Answer "is this line inside an HTTP entry point?" from the routing table."""
     from ..models import HeuristicSignal
 
     path = finding.code_context.file_path
     line = finding.code_context.start_line or 0
-    route = routes.enclosing(path, line)
-    if route is not None:
+    registrations = routes.enclosing_all(path, line)
+    if registrations:
+        entrypoint = "handler matched by a local route registration"
+        signal = "route registrations for the flagged handler"
+        if registrations[0].language == "php":
+            registrations = registrations[:1]
+            entrypoint = "inside an HTTP entry point"
+            signal = "the flagged line is inside a routed controller action"
+        detail = " | ".join(route.describe() for route in registrations[:6])
+        if len(registrations) > 6:
+            detail += f" | {len(registrations) - 6} more registrations"
         return (
-            f"inside an HTTP entry point — {route.describe()}",
+            f"{entrypoint} — {detail}",
             HeuristicSignal(
                 name="http_entrypoint_method",
-                detail=f"the flagged line is inside a routed controller action: {route.describe()}",
-                direction="toward_confirmed",
-                weight=0.6,
+                detail=f"{signal}: {detail}",
+                direction="neutral",
+                weight=0.0,
             ),
         )
 
+    if symbols and path.lower().endswith((".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")):
+        paths = dict.fromkeys(route.describe() for caller in symbols.callers if caller.call_source == "callHierarchy"
+                             for route in routes.enclosing_all(caller.file_path, caller.line))
+        if paths:
+            detail = " | ".join(list(paths)[:6])
+            return (
+                f"one call from an indexed HTTP handler (LSP) — {detail}",
+                HeuristicSignal(name="near_http_entrypoint", detail=f"LSP incoming calls from indexed routes: {detail}",
+                                direction="neutral", weight=0.0),
+            )
     hit = routes.perimeter(path)
     if hit is not None:
         hops, chain = hit

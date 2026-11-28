@@ -21,6 +21,10 @@ Be strict about "only", and read each component's description literally:
 - A flaw whose vulnerable code is also used outside the component — a general
   cryptographic primitive, a parser shared with unrelated features — is `none`.
 - A component the text does not tie to the flaw is `none`, however likely it seems.
+- Platform lines (Go only) limit a vulnerable import to the listed GOOS/GOARCH. An
+  operating-system component applies only when **every** line names a GOOS that
+  component covers; a single `any GOOS` line, or a GOOS the component does not
+  cover, is `none`. Quote the line itself.
 
 `quote` must be one sentence or clause copied character-for-character from the
 advisory text or the symbol list, and it must be what ties the flaw to the

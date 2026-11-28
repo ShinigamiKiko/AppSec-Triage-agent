@@ -12,7 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.5"]
+dev = ["ruff>=0.5", "pytest>=8"]
 
 [project.scripts]
 appsec-triage = "appsec_triage.cli:main"

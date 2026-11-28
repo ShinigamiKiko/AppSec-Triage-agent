@@ -7,16 +7,28 @@ description: >-
 
 facts:
   tls_terminated_at_ingress: true
+  backend_connection_plaintext: true
   internet_exposure_via_ingress_only: true
+  inbound_http_rate_limiting_by_platform: true
+  repository_compose_is_local: true
+  repository_nginx_is_local: true
   liveness_probes_by_platform: true
   run_as_non_root_by_platform: false
   secrets_injected_at_deploy: false
   no_ssh_in_workloads: true
+  no_ldap_in_workloads: true
   host_platform_owned: true
   no_gui_or_hardware_in_workloads: true
+  # Все рабочие нагрузки — Linux-контейнеры; Windows, macOS и BSD не запускаются.
+  linux_workloads_only: true
+  # Composer, npm/yarn/pnpm, pip и Go toolchain запускаются только при сборке образа,
+  # на манифестах и lock-файлах самого репозитория; сервис их в работе не вызывает.
+  package_managers_build_time_only: true
   # Laravel и React — не факты платформы: на одном фреймворке написан один сервис, на
   # другом — другой. Они решаются по манифестам сканируемого репозитория (`present_if:`
   # у компонента ниже): нет в нём Laravel — его CVE закрываются, есть — разбираются.
+runtime_platform:
+  os: linux
 
 # register_argc_argv в php.ini PHP-FPM базовых образов. С On строка запроса веб-запроса
 # попадает в $_SERVER['argv'] и через --env меняет APP_ENV (symfony/runtime GHSA-fqc7,
@@ -56,13 +68,86 @@ out_of_scope_components:
     requires: host_platform_owned
     owner: platform-security
     describe: >-
-      Host and node components: Linux kernel, kernel modules, eBPF, syscalls,
+      Host and node components: the running Linux kernel and its modules, eBPF,
       device drivers, firmware, BIOS/UEFI, bootloaders, hypervisors, VM/container
-      escape, systemd/udev, cgroups/namespaces, and the container runtime.
-      These are attached to the machine or node, not to the application pod.
-    keywords: [kernel, eBPF, syscall, firmware, BIOS, UEFI, bootloader, hypervisor, "VM escape", "container escape", systemd, udev, cgroup, namespace, runc, containerd, kubelet, etcd]
+      escape, systemd/udev, cgroups/namespaces as kernel features, and the
+      container runtime (runc, containerd, kubelet). These are attached to the
+      machine or node, not to the application pod. A kernel flaw reported on an
+      image package that only ships kernel headers or tools (linux-libc-dev,
+      linux-headers-*, linux-kbuild) still belongs here: the pod runs the node's
+      kernel, not a kernel from the image.
+      NOT covered — these run inside the application and are `none`: a language's
+      system-call wrappers compiled into the binary (the Go `syscall` package,
+      golang.org/x/sys, Node's `process`/`os`, Python's `os`), libc (glibc, musl),
+      language runtimes, and libraries that merely carry the word "kernel" in their
+      name (semantic-kernel, Jupyter or IPython kernels). An advisory that only
+      lists the kernel among the effects of a flaw elsewhere (an OOM kill) is `none`.
+    keywords: [kernel, eBPF, firmware, BIOS, UEFI, bootloader, hypervisor, "VM escape", "container escape", systemd, udev, cgroup, runc, containerd, kubelet, etcd, linux-libc-dev]
     markers: ["/proc/", "/sys/", "CAP_SYS_ADMIN", "privileged: true", "hostPID: true", "hostNetwork: true"]
     why: "уязвимость относится к машине, node или container runtime; это зона platform-security, а не приложения в pod"
+  - id: ldap
+    requires: no_ldap_in_workloads
+    describe: >-
+      Any use of LDAP by the service itself, on either side: binding to or
+      searching a directory, building LDAP filters or DNs, serving LDAP, and the
+      LDAP client libraries (php-ldap, symfony/ldap, go-ldap, ldapjs, ldap3,
+      python-ldap, javax.naming.ldap). NOT covered — `none`: a flaw where LDAP is
+      only the attacker's delivery channel for something else the service does
+      (a JNDI lookup as in Log4Shell, an SSRF that can reach an LDAP URL), and
+      ASN.1/BER parsers shared with X.509 and other formats.
+    keywords: [LDAP, LDAPS]
+    markers: ["ldap_connect", "ldap_bind", "Symfony\\Component\\Ldap", "go-ldap/ldap", "ldapjs", "import ldap3", "import ldap", "javax.naming.ldap"]
+    why: "LDAP в сервисах не используется ни как клиент, ни как сервер"
+  - id: inbound_tls
+    requires: tls_terminated_at_ingress
+    # Свой TLS-listener в коде или re-encrypt на ingress значит, что сервис всё же
+    # принимает TLS: тогда CVE разбирается как обычно, а не закрывается.
+    markers_reopen: true
+    describe: >-
+      The service accepting TLS connections itself: TLS server handshake
+      processing, server-side session resumption and tickets, server certificate
+      selection (SNI callbacks), and a server verifying client certificates.
+      Server side only. NOT covered — `none`: TLS clients (outbound HTTPS,
+      database, cache or queue connections over TLS), X.509 and certificate
+      parsing that clients also run, general cryptographic primitives, and flaws
+      of HTTP/2 or any other protocol that also occur without TLS.
+    keywords: [TLS, SSL, handshake, "server certificate", "client certificate", SNI, "session ticket", "session resumption", ALPN]
+    markers: ["ListenAndServeTLS", "ServeTLS(", "tls.Listen(", "tls.NewListener(", "https.createServer", "tls.createServer", "http2.createSecureServer", "server_side=True", "backend-protocol: \"HTTPS\"", "backend-protocol: HTTPS", "backend-protocol: \"GRPCS\""]
+    why: "входящий TLS терминируется на ingress-контроллере; сервис получает plaintext"
+  - id: non_linux_os
+    requires: linux_workloads_only
+    markers_reopen: true
+    describe: >-
+      Flaws that exist only when the code runs on an operating system other than
+      Linux: Windows (drive letters, backslashes, UNC paths, reserved names such
+      as NUL or CON, CreateProcess and .bat/.cmd argument quoting, the registry,
+      DLL search order), macOS/darwin, FreeBSD, OpenBSD, NetBSD, DragonFly,
+      Solaris/illumos, AIX, Plan 9, and wasm/js targets. Covered only when the
+      advisory, or every platform line, limits the flaw to those systems. A flaw
+      that also occurs on Linux, or a platform line saying `any GOOS`, is `none`.
+    keywords: [Windows, macOS, darwin, FreeBSD, OpenBSD, NetBSD, DragonFly, Solaris, illumos, AIX, plan9, wasm, ".bat", ".cmd"]
+    markers: ["GOOS=windows", "GOOS=darwin", "mcr.microsoft.com/windows", "servercore", "nanoserver", "runs-on: windows", "kubernetes.io/os: windows"]
+    why: "все рабочие нагрузки — Linux-контейнеры; уязвимость только для другой ОС к ним не относится"
+  - id: build_tooling
+    requires: package_managers_build_time_only
+    owner: ci-build
+    markers_reopen: true
+    describe: >-
+      Package managers and toolchains run only while the image is built, on the
+      repository's own manifests and lock files: Composer (composer/composer
+      itself), the npm, yarn and pnpm command-line tools, pip, pipenv, poetry,
+      Maven, Gradle, and the Go command and toolchain (cmd/go, cmd/cgo, go get,
+      go mod download, toolchain switching). Covered: flaws exploited by running
+      such a tool on an attacker-controlled project, repository, package, branch
+      name or VCS server. NOT covered — `none`: libraries the application loads
+      at runtime, even ones published by the same project (composer/semver,
+      composer/ca-bundle, the generated autoloader under vendor/composer, npm
+      packages the application requires such as semver or tar), Go
+      standard-library packages compiled into the binary (net/http, crypto/*,
+      archive/*), and any tool the service itself starts while running.
+    keywords: ["composer/composer", Composer, "npm CLI", "npm cli", yarn, pnpm, pip, pipenv, poetry, "cmd/go", "cmd/cgo", "go command", "go get", toolchain, Gradle, Maven]
+    markers: ["exec.Command(\"go\"", "Process(['composer'", "Process([\"composer\"", "shell_exec('composer", "exec('composer", "spawn('npm'", "execSync('npm", "subprocess.run([\"pip\""]
+    why: "менеджеры пакетов и toolchain запускаются только на сборке, на lock-файлах самого репозитория"
   - id: laravel
     # Вне области только там, где ни composer.json, ни composer.lock (в корне и до двух
     # уровней вглубь, без vendor/) не называют Laravel, Lumen или пакет illuminate/*:
@@ -105,6 +190,10 @@ out_of_scope_components:
     why: "в pod нет desktop GUI и физических устройств; это не runtime приложения"
 
 platform_handles:
+  - rule: js/missing-rate-limiting
+    requires: inbound_http_rate_limiting_by_platform
+    sast: true
+    why: "ограничение частоты входящих HTTP-запросов на внешнем контуре задаёт инфраструктурная команда"
   - rule: "DS-0026"
     requires: liveness_probes_by_platform
     why: "живость контейнера проверяет kubelet через livenessProbe, HEALTHCHECK в образе не используется"

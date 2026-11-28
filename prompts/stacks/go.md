@@ -10,7 +10,7 @@ detect:
 # sorts first, so its map is shown first and this one adds only paths it did not show.
 where:
   entry points: ["main.go", "cmd/", "*/cmd/"]
-  HTTP routing and handlers: ["router/", "*/router/", "routes/", "*/routes/", "handlers/", "*/handlers/", "handler/", "*/handler/", "*/http/", "*/transport/", "server/", "*/server/", "controllers/", "*/controllers/"]
+  HTTP routing and handlers: ["router/", "*/router/", "routes/", "*/routes/", "handlers/", "*/handlers/", "handler/", "*/handler/", "*/http/", "*/transport/", "*/delivery/", "server/", "*/server/", "controllers/", "*/controllers/", "api/", "*/api/"]
   gRPC and API contracts: ["api/", "*/api/", "proto/", "*/proto/", "*/grpc/", "grpc/", "*/pb/"]
   auth and middleware: ["middleware/", "*/middleware/", "middlewares/", "*/middlewares/", "auth/", "*/auth/", "*/interceptor/", "*/interceptors/"]
   request input and validation: ["dto/", "*/dto/", "*/request/", "*/requests/", "*/validator/", "*/validation/"]
@@ -20,6 +20,22 @@ where:
   configuration: ["config/", "*/config/", "configs/"]
 where_exclude: ["*/testdata", "testdata", "*/mocks", "mocks", "docs", "*/docs", "third_party"]
 ---
+**Route registration.** Start with `main.go`, `cmd/`, `router/`, `routes/`,
+`server/`, `internal/http/`, `internal/transport/`, and `internal/delivery/`.
+Search for `http.Handle`, `http.HandleFunc`, `ServeMux.Handle`,
+`r.Handle` / `r.HandleFunc`, `router.Get` / `Post` / `Put` / `Delete`,
+`r.Route`, `r.Mount`, `r.Use`, Gin `engine.GET` / `Group` / `Use`,
+Fiber `app.Get` / `Group` / `Use`, Echo `e.GET` / `Group` / `Use`, and
+gRPC `Register*Server` plus unary and stream interceptors. A route may be
+registered in a different package from its handler. Resolve the handler before
+judging its authorization.
+
+**Go route map.** Treat `Group` / `Route` prefixes and middleware registration
+order as part of the route. Record the effective method, path, handler and
+middleware. A middleware name is a lead for inspection, not proof that it checks
+the required role or object owner. A route on the root router can be public
+while a sibling route in an authenticated group is protected.
+
 **Request input.** `r.URL.Query()`, `r.FormValue()`, `r.PostFormValue()`, `r.PathValue()`, `r.Header`,
 `r.Cookie()`, `json.NewDecoder(r.Body).Decode()`; router helpers `chi.URLParam`, `mux.Vars`, gin
 `c.Param` / `c.Query` / `c.ShouldBind*`, echo `c.Param` / `c.Bind`; in gRPC, every field of the

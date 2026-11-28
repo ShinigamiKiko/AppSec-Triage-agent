@@ -57,4 +57,4 @@ Parameterisation means **the value never becomes part of the SQL text**:
 
 ### Trace discipline
 
-The `TRACE` section is the only dataflow you may reason about. If the trace stops before reaching a sink, or the sanitizer status is `not reported`, the honest answer is `unknown` with `"sanitizer status not reported"` in `missing_information`. Never assume a framework sanitizes by default; say you cannot see it.
+Use the scanner `TRACE` together with grounded code from `RESOLVED SYMBOLS` and `REPOSITORY EVIDENCE`. If the available path stops before reaching a sink, or no source or sink is established, the honest answer is `unknown`. If the scanner did not report a sanitizer but repository evidence shows one, judge that exact code and its position on the path; if the relevant code is missing, use `unknown` with `"sanitizer status not reported"` in `missing_information`. Never assume a framework sanitizes by default.

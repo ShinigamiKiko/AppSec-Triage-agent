@@ -30,23 +30,29 @@ class SourceResolver:
 
     def _resolve(self, file_path: str) -> Path | None:
         rel = Path(file_path.replace("\\", "/"))
+        if rel.is_absolute():
+            try:
+                direct = rel.resolve()
+                if direct.is_file() and any(direct.is_relative_to(root) for root in self.roots):
+                    return direct
+            except OSError:
+                pass
+        matches: list[Path] = []
         for root in self.roots:
-            for candidate in (root / rel, root / rel.name):
+            candidates = [root / rel]
+            candidates.extend(root / Path(*rel.parts[i:]) for i in range(1, len(rel.parts)))
+            for candidate in candidates:
                 try:
                     full = candidate.resolve()
                 except OSError:
                     continue
-                if not full.is_relative_to(root) or not full.is_file():
-                    continue
-                return full
-            parts = rel.parts
-            for i in range(1, len(parts)):
-                try:
-                    full = (root / Path(*parts[i:])).resolve()
-                except OSError:
-                    continue
-                if full.is_relative_to(root) and full.is_file():
-                    return full
+                if full.is_relative_to(root) and full.is_file() and full not in matches:
+                    matches.append(full)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            log.warning("ambiguous source path %s matched %d files; no source text was substituted", file_path,
+                        len(matches))
         return None
 
     def _lines(self, path: Path) -> list[str] | None:

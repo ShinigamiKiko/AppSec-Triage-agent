@@ -1,16 +1,14 @@
-"""Opengrep: fast pattern and intra-file taint rules, an extra pass over every language.
+"""Opengrep: the default pattern and intra-file taint pass over every language.
 
-It replaces no scanner. It runs first, on any language the tree has, and reads
-every file — templates and configs included — in seconds, finding what a pattern
-can see; each language's own scanner (Psalm, CodeQL) then follows the data across
-functions. Every Opengrep result goes to the model for confirmation (see
-`pipeline._model_confirms`): a pattern match is a lead, never a verdict.
+Other scanners are added only by an explicit ``-s``. In-scope Opengrep results go
+to the model for confirmation (see `pipeline._model_confirms`).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from ..config import CONFIG_DIR
 from .base import Availability, Scanner, ScannerError, ScanResult
 
 
@@ -29,9 +27,20 @@ class OpengrepScanner(Scanner):
         return False
 
     def _rules(self) -> list[str]:
-        """Rule files or registry packs (`p/security-audit`) as the profile lists them."""
-        return [str(Path(rule).expanduser()) if not str(rule).startswith(("p/", "r/")) else str(rule)
-                for rule in self.cfg.rules]
+        """Rule files or registry packs; local rules are anchored to the profile directory."""
+        base = Path(self.cfg.local_rules_dir).expanduser() if self.cfg.local_rules_dir else None
+        if base is not None and not base.is_absolute():
+            base = CONFIG_DIR / base
+        rules = []
+        for rule in self.cfg.rules:
+            if str(rule).startswith(("p/", "r/")):
+                rules.append(str(rule))
+                continue
+            path = Path(rule).expanduser()
+            if base is not None and not path.is_absolute():
+                path = base / path
+            rules.append(str(path))
+        return rules
 
     def available(self) -> Availability:
         missing = [rule for rule in self._rules() if not rule.startswith(("p/", "r/")) and not Path(rule).exists()]

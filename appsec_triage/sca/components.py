@@ -31,6 +31,10 @@ _MARKER_SUFFIXES = {".go", ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".java", 
 _MAX_FILES = 8000
 _MAX_BYTES = 600_000
 _MAX_MARKERS = 5
+_BUILD_TOOL_PACKAGES = {
+    "composer/composer", "composer", "npm", "yarn", "pnpm", "pip", "pipenv", "poetry",
+    "maven", "gradle", "golang.org/toolchain", "cmd/go", "cmd/cgo", "go/build",
+}
 
 
 def _normalized(text: str) -> str:
@@ -45,6 +49,7 @@ class Exclusion:
     quote: str
     why: str = ""
     markers: list[str] = field(default_factory=list)
+    deterministic: bool = False
 
     def render(self) -> str:
         head = (f"вне платформы: {self.component.why} ({self.component.basis}); "
@@ -65,7 +70,8 @@ class Exclusion:
             reasons.insert(1, self.why)
         if self.markers:
             reasons.append("антипаттерн — компонент всё же найден в проекте: " + ", ".join(self.markers))
-        return CVEDecision(CVEVerdict.INFRASTRUCTURE,
+        verdict = CVEVerdict.NOT_APPLICABLE if self.deterministic else CVEVerdict.INFRASTRUCTURE
+        return CVEDecision(verdict,
                            f"к сервису не относится: {self.component.why}", reasons, list(self.markers))
 
 
@@ -74,7 +80,8 @@ def candidates(advisory, deployment) -> list:
     active = getattr(deployment, "components_out_of_scope", None)
     if active is None:
         return []
-    text = "\n".join([advisory.summary or "", advisory.details or "", " ".join(advisory.symbols or [])])
+    text = "\n".join([advisory.summary or "", advisory.details or "", " ".join(advisory.symbols or []),
+                      "\n".join(getattr(advisory, "platforms", None) or [])])
     return [
         component for component in active()
         if not component.keywords or any(
@@ -119,21 +126,42 @@ def markers_in(roots, markers: list[str]) -> list[str]:
     return hits
 
 
-def classify(advisory, deployment, client, roots) -> Exclusion | None:
+def classify(advisory, deployment, client, roots, package: str = "") -> Exclusion | None:
     """The out-of-scope component this CVE needs, or None to analyse it normally."""
+    active = (deployment.components_out_of_scope() if deployment is not None else [])
+    package_name = (package or getattr(advisory, "package", "") or "").strip().lower()
+    if (package_name in _BUILD_TOOL_PACKAGES
+            and getattr(deployment, "facts", {}).get("package_managers_build_time_only") is True):
+        build_tool = next((item for item in active if item.id == "build_tooling"), None)
+        if build_tool is not None:
+            return Exclusion(build_tool, f"Package: {package_name}",
+                             "пакет является CLI/toolchain и по deployment-контракту запускается только при сборке",
+                             deterministic=True)
     if client is None:
         return None
     found = candidates(advisory, deployment)
     if not found:
         return None
+    # A component the code shows in use is not out of scope for this service: drop it
+    # before asking, so the model is never offered a closure the repository contradicts.
+    in_use = {c.id: hits for c in found if getattr(c, "markers_reopen", False)
+              and (hits := markers_in(roots, c.markers))}
+    for component_id, hits in in_use.items():
+        log.info("%s: component %s is in use (%s); analysed normally",
+                 advisory.advisory_id, component_id, ", ".join(hits))
+    found = [c for c in found if c.id not in in_use]
+    if not found:
+        return None
 
     advisory_text = "\n".join(part for part in (advisory.summary, advisory.details) if part)
     symbols = ", ".join(advisory.symbols or [])
+    platforms = "\n".join(getattr(advisory, "platforms", None) or [])
     material = "\n".join([
         f"Advisory: {advisory.advisory_id}",
         f"Package: {advisory.package} ({advisory.ecosystem})",
         "=== ADVISORY TEXT ===", advisory_text[:6000] or "(нет текста)",
         *(["=== VULNERABLE SYMBOLS (from the vulnerability database) ===", symbols] if symbols else []),
+        *(["=== PLATFORMS THE DATABASE LIMITS EACH VULNERABLE IMPORT TO ===", platforms] if platforms else []),
         "", "=== COMPONENTS THE PLATFORM DOES NOT RUN ===",
         *(f"- {component.id}: {component.describe}" for component in found),
     ])
@@ -148,7 +176,7 @@ def classify(advisory, deployment, client, roots) -> Exclusion | None:
     if component is None:
         return None
     quote = str(answer.get("quote") or "").strip()
-    if not quote or _normalized(quote) not in _normalized(f"{advisory_text}\n{symbols}"):
+    if not quote or _normalized(quote) not in _normalized(f"{advisory_text}\n{symbols}\n{platforms}"):
         log.info("discarding ungrounded component answer for %s", advisory.advisory_id)
         return None
     return Exclusion(component, quote, str(answer.get("why") or "").strip()[:300],

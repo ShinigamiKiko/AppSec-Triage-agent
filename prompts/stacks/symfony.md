@@ -48,10 +48,13 @@ places to look.
 **Escaping does not make a URL safe.** In `href="{{ value }}"`, `src="{{ value }}"`,
 `action="{{ value }}"` or `formaction` HTML escaping leaves `javascript:alert(1)` intact — a click
 runs it — and any `https://evil.example` stays an open redirect. Auto-escaping is no reason to close
-such a finding. It is safe when the URL comes from `path()`, `url()`, `ea_url()` or another router
-call, or when the value is checked to start with `/` (not `//` or `/\`) or an allowed `https://` host. A
-value from `$request->query` such as `referrer` / `returnUrl` passed straight to the template is
-the classic case.
+such a finding. A URL generated entirely by `path()` or `url()` is normally safe
+for scheme and host. For `ea_url()` and methods that copy request state, including
+`includeReferrer()`, verify the installed implementation and the exact arguments;
+without them, do not assume that raw request data cannot affect the result. It is
+safe when the value is checked to start with `/` (not `//` or `/\`) or an allowed
+`https://` host. A value from `$request->query` such as `referrer` / `returnUrl`
+passed straight to the template is the classic case.
 
 **Request input.** Untrusted sources are `$request->query`, `$request->request`,
 `$request->getContent()`, `$request->headers`, `$request->cookies`, route parameters via

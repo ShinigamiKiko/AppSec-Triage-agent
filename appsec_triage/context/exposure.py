@@ -73,6 +73,27 @@ class Exposure:
         shown = ", ".join(sorted(routes)[:3]) + (f" и ещё {len(routes) - 3}" if len(routes) > 3 else "")
         return f"authenticated: {', '.join(sorted(roles))} — маршруты {shown} ({where})"
 
+    def assess(self, file_path: str) -> list[dict[str, object]]:
+        """Route-level access facts; an unmatched rule is unresolved, never an assumed public endpoint."""
+        rel = self._relative(file_path)
+        if rel is None:
+            return []
+        facts = []
+        for route in sorted(self._routes_of(rel)):
+            if any(re.search(pattern, route) for pattern in self.open_firewalls):
+                facts.append({"route": route, "access": "public", "reason": "firewall security: false"})
+                continue
+            rule = next((item for item in self.rules if re.search(item.pattern, route)), None)
+            if rule is None:
+                facts.append({"route": route, "access": "unresolved", "reason": "no matching access_control rule"})
+            elif rule.public:
+                facts.append({"route": route, "access": "public",
+                              "reason": f"{self.source}:{rule.line} ({', '.join(rule.roles)})"})
+            else:
+                facts.append({"route": route, "access": "authenticated", "roles": rule.roles,
+                              "reason": f"{self.source}:{rule.line}"})
+        return facts
+
     # -- routes ---------------------------------------------------------------------------
     def _relative(self, file_path: str) -> str | None:
         path = (file_path or "").replace("\\", "/")

@@ -1,4 +1,4 @@
-"""Benchmark runner: same corpus, same prompts, N providers, one comparison table."""
+"""Benchmark runner: one configured model, one labelled corpus, reproducible evidence."""
 
 from __future__ import annotations
 
@@ -37,7 +37,6 @@ def load_labels(corpus: Path) -> dict[str, str]:
 
 def run_bench(
     corpus: Path,
-    providers: list[str],
     cfg: PipelineConfig,
     out_dir: Path,
     limit: int | None = None,
@@ -98,25 +97,22 @@ def run_bench(
                     "Fix it (see `appsec-triage doctor`), or accept degraded numbers explicitly with --no-lsp."
                 )
 
-    cards = []
     try:
-        for name in providers:
-            provider_cfg = load_provider_config(name)
-            client = build_client(provider_cfg)
-            try:
-                run = TriagePipeline(client, provider_cfg, cfg, source=source, symbols=symbols).run(
-                    findings, progress=progress
-                )
-            finally:
-                client.close()
-
-            audit.write_jsonl(run, out_dir / f"verdicts-{name}.jsonl")
-            cards.append(score(run.records, labels, provider=name, model=provider_cfg.model))
+        provider_cfg = load_provider_config()
+        client = build_client(provider_cfg)
+        try:
+            run = TriagePipeline(client, provider_cfg, cfg, source=source, symbols=symbols).run(
+                findings, progress=progress
+            )
+        finally:
+            client.close()
+        audit.write_jsonl(run, out_dir / "verdicts-llm.jsonl")
+        card = score(run.records, labels, provider="llm", model=provider_cfg.model)
     finally:
         if symbols:
             symbols.close()
 
-    result = compare(cards)
+    result = compare([card])
     result["corpus"] = str(corpus)
     result["labelled_findings"] = len(labels)
     result["prompt_pack"] = cfg.prompt_pack

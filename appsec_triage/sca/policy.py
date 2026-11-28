@@ -12,7 +12,7 @@ Most outcomes are decided here without a model call:
 |   (a hostile package; a code-execution flaw only |                 |                   |         |
 |   when the build takes untrusted input)          |                 |                   |         |
 | build-only, no build risk                         | false_positive  | low               | no      |
-| gadget: needs another flaw to fire first         | false_positive* | low               | no      |
+| gadget: needs another flaw to fire first         | unknown | low               | no      |
 | image-only: in the image, nothing loads it       | false_positive* | low               | no      |
 | LSP resolved every reference, none in project   | false_positive  | none              | no      |
 | transitive, parent source has no path            | false_positive  | low               | no      |
@@ -171,10 +171,10 @@ def decide(outcome: CVEVerdict | None, *, shipped: str = "unknown", severity: st
 
     if needs_other_vuln:
         return DependencyPolicy(
-            "false_positive", "low", False,
-            "закрыто с пометкой: это гаджет — срабатывает только в паре с отдельной уязвимостью "
-            "(загрязнением Object.prototype или внедрённой разметкой), сам по себе не эксплуатируется. "
-            f"Если такая уязвимость найдётся в проекте, находка возвращается; {fix}",
+            "unknown", "low", True,
+            "это гаджет: для эксплуатации нужен отдельный primitive в этом же проекте. "
+            "Наличие или отсутствие такого primitive не доказано, поэтому находка не закрывается автоматически; "
+            f"{fix}",
             "needs_other_vuln")
 
     if installed_symbol_absent and outcome is not CVEVerdict.NOT_REACHED:

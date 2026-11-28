@@ -17,6 +17,7 @@ from .. import resolve_cache
 from ..resolve import SymbolResolver, VulnerableSymbol
 from ..entrypoints import READERS as _ENTRYPOINTS, php as php_entrypoints
 from ..lang import rules_for_ecosystem
+from .. import go_context
 
 log = logging.getLogger(__name__)
 
@@ -27,17 +28,18 @@ class ChainSupport:
                  codeql_binary: str = "codeql", psalm_binary: str | None = None,
                  parallel_llm: int = 1, max_tool_calls: int = 20,
                  sbom_path: str = "", callsite_search_rounds: int = 3,
-                 callsite_dataflow_requests: int = 4, skip_closure_audits=(),
-                 closures_final: bool = False) -> None:
+                 callsite_dataflow_requests: int = 4,
+                 dependency_manifest_root: Path | None = None) -> None:
         self._client = client
         self._max_tool_calls = max_tool_calls
         self._callsite_rounds = max(1, callsite_search_rounds)
         self._callsite_dataflow = max(0, callsite_dataflow_requests)
-        self._skip_audits = frozenset(skip_closure_audits or ())
-        # An automatic closure is final: checked before any model step (Ollama's profile).
-        self._closures_final = closures_final
         self._resolver = SymbolResolver(client, roots=[Path(r) for r in roots])
         self._roots = [Path(r) for r in roots]
+        self._dependency_manifest_root = dependency_manifest_root
+        self._go_context = go_context.load(self._roots)
+        if self._go_context:
+            log.info("Go dependency context: %d module(s)", len(self._go_context))
         self._lsp = lsp
         self._routes = routes
         self._nvd_api_key = nvd_api_key
@@ -65,13 +67,35 @@ class ChainSupport:
                 log.warning("%s — граф будет построен отдельным проходом cdxgen", problem)
         self._wirings: dict[str, container_mod.Wiring] = {}
         self._exploit = exploit_mod.ExploitabilityService()
-        self._symbols: dict[tuple[str, str], object] = {}
+        self._symbols: dict[tuple[str, str, str, str], object] = {}
         self._batched: dict[tuple[str, str], tuple[codeql_api.ApiAnswer, frozenset[str]]] = {}
         self._shipping: dict[str, object] = {}
         self._investigations: dict[tuple, object] = {}
         self.stats = {"resolved": 0, "called": 0, "absent": 0,
                       "not_distributed": 0, "undecided": 0, "out_of_scope": 0,
                       "unaudited_closures": 0, "version_unaffected": 0}
+
+    def go_dependency_context(self, package: str) -> str:
+        """Return compact build-aware Go facts for the current dependency."""
+        for module in self._go_context:
+            if package == module.path or any(package == name or package.startswith(name + "/")
+                                             for name in module.parents):
+                context = module.context(package)
+                if self._sbom:
+                    from .. import sbom as sbom_mod
+                    names = {str(item.get("name") or "") for item in sbom_mod.components(self._sbom).values()}
+                    if package in names and not any(package == name or package.startswith(name + "/")
+                                                    for name in module.loaded):
+                        context += "\nSBOM disagreement: component is present in SBOM but absent from go list -deps"
+                return context
+        return ""
+
+    def go_dependency_facts(self, package: str) -> dict[str, object] | None:
+        for module in self._go_context:
+            if package == module.path or any(package == name or package.startswith(name + "/")
+                                             for name in module.parents):
+                return module.facts(package)
+        return None
 
     @staticmethod
     def _identifiers(finding) -> list[str]:
@@ -113,7 +137,8 @@ class ChainSupport:
         with self._dataflow_lock:
             project = self._shipping.get(key)
             if project is None:
-                project = self._shipping[key] = ProjectShipping(root, self._graphs.get(key))
+                project = self._shipping[key] = ProjectShipping(
+                    root, self._graphs.get(key), manifest_root=self._dependency_manifest_root)
         return project.facts(dependency.package, dependency.ecosystem or "npm")
 
     def _placement(self, package: str) -> Placement | None:
@@ -121,9 +146,11 @@ class ChainSupport:
             return None
         for root in self._roots:
             key = str(root)
-            if key not in self._graphs:
-                self._graphs[key] = DependencyGraph.from_project(root, document=self._sbom)
-            placement = self._graphs[key].placement(package)
+            manifest_root = self._dependency_manifest_root if root == self._roots[0] else None
+            graph, _ = self._once(
+                self._graphs, key, lambda: DependencyGraph.from_project(
+                    root, document=self._sbom, manifest_root=manifest_root))
+            placement = graph.placement(package)
             if placement.known:
                 return placement
         return placement if self._roots else None
@@ -348,7 +375,7 @@ class ChainSupport:
     def _resolve_symbol(self, advisory, version: str):
         """The vulnerable symbol for this advisory, resolved once per run — and, with
         APPSEC_CACHE_DIR set, once per advisory, version, model and prompts across runs."""
-        key = (str(getattr(advisory, "advisory_id", "") or ""), version or "")
+        key = (advisory.advisory_id, advisory.package, advisory.ecosystem, version)
 
         def compute():
             stored_key = None

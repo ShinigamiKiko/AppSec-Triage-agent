@@ -28,7 +28,7 @@ def supports_tools(client: Any) -> bool:
 
 
 def function_tool(name: str, description: str, properties: dict[str, dict], required: list[str]) -> dict[str, Any]:
-    """One tool definition in the shape both Ollama and chat-completions accept."""
+    """One tool definition in the Chat Completions function-calling shape."""
     return {"type": "function", "function": {
         "name": name,
         "description": description,

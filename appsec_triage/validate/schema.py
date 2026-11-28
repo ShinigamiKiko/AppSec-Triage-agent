@@ -43,15 +43,15 @@ VERDICT_SCHEMA: dict[str, Any] = {
             ],
         },
         "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-        "exploitability": {"type": "string", "enum": ["trivial", "moderate", "difficult"]},
-        "impact": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+        "exploitability": {"type": ["string", "null"], "enum": ["trivial", "moderate", "difficult", None]},
+        "impact": {"type": ["string", "null"], "enum": ["critical", "high", "medium", "low", None]},
         "confidence_rationale": {
             "type": "string",
             "description": "Why this number: what you are sure of, and what keeps it from being higher.",
         },
         "cwe": {"type": ["string", "null"]},
         "vulnerable_symbol": {
-            "type": "object",
+            "type": ["object", "null"],
             "additionalProperties": False,
             "required": ["name", "kind", "location", "why"],
             "properties": {
@@ -77,9 +77,9 @@ VERDICT_SCHEMA: dict[str, Any] = {
         "dataflow": {
             "type": "array",
             "description": (
-                "The path, one hop per step, ordered. Reconstruct ONLY from the TRACE and CODE "
-                "sections you were given. If no trace was provided, return an empty array — "
-                "do not invent hops."
+                "The path, one hop per step, ordered. Reconstruct from TRACE, CODE CONTEXT, "
+                "RESOLVED SYMBOLS and REPOSITORY EVIDENCE. If no path was provided, return an "
+                "empty array — do not invent hops."
             ),
             "items": {
                 "type": "object",
@@ -223,6 +223,14 @@ def _build(data: object) -> Verdict:
         steps = [s for s in data["dataflow"] if isinstance(s, dict)]
         step_keys = set(VERDICT_SCHEMA["properties"]["dataflow"]["items"]["properties"]) | {"grounded"}
         for i, raw_step in enumerate(steps, 1):
+            # Some models put the role in "step" or "order". Array order already
+            # specifies the sequence, so no evidence or verdict needs to be inferred.
+            order = raw_step.get("order", raw_step.get("step"))
+            if isinstance(order, str) and order.strip().lower() in ("source", "propagation", "sanitizer", "sink"):
+                raw_step.setdefault("role", order.strip().lower())
+                raw_step["order"] = i
+            elif isinstance(order, str) and not order.strip().isdigit():
+                raw_step["order"] = i
             for alias, ours in (("step", "order"), ("type", "role"), ("why", "explanation")):
                 if ours not in raw_step and alias in raw_step:
                     raw_step[ours] = raw_step[alias]
@@ -232,7 +240,7 @@ def _build(data: object) -> Verdict:
             raw_step.setdefault("order", i)
             role = str(raw_step.get("role", "propagation")).strip().lower()
             raw_step["role"] = role if role in ("source", "propagation", "sanitizer", "sink") else "propagation"
-        data["dataflow"] = sorted(steps, key=lambda s: s.get("order", 0))
+        data["dataflow"] = steps
     if isinstance(data.get("vulnerable_symbol"), str):
         data["vulnerable_symbol"] = {"name": data["vulnerable_symbol"], "kind": "api_call"}
     if isinstance(data.get("vulnerable_symbol"), dict):
@@ -265,6 +273,8 @@ def _build(data: object) -> Verdict:
     data = {k: v for k, v in data.items() if k in allowed}
 
     try:
-        return Verdict.model_validate(data)
+        parsed = Verdict.model_validate(data)
+        parsed.dataflow.sort(key=lambda step: step.order)
+        return parsed
     except ValidationError as exc:
         raise SchemaError(f"verdict failed schema validation: {exc}") from exc

@@ -138,6 +138,7 @@ def discover(root: Path | str, *, sbom_path: Path | None = None,
                     fixed_versions=entry.fixed_versions,
                     advisory_url=f"https://osv.dev/vulnerability/{entry.advisory_id}",
                     dev_only=item["dev"] or None,
+                    cvss_score=entry.cvss_score,
                 ),
             ))
 

@@ -61,6 +61,12 @@ class Advisory:
     severity_level: str = ""
     problem: str = ""
     affected: list[dict] = field(default_factory=list)
+    platforms: list[str] = field(default_factory=list)
+    """Go only: the GOOS/GOARCH each vulnerable import is limited to, as OSV states it
+    (`ecosystem_specific.imports[].goos`), one line per import path. Empty when the
+    database limits nothing."""
+    platform_constraints: list[dict] = field(default_factory=list)
+    cvss_score: float | None = None
 
     @property
     def text(self) -> str:
@@ -133,11 +139,11 @@ def _roundup(value: float) -> float:
 
 def cvss3_base_score(vector: str) -> float | None:
     """Base score of a CVSS 3.x vector, per the FIRST specification."""
-    if not vector.startswith("CVSS:3"):
+    if not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
         return None
     try:
         metrics = dict(part.split(":", 1) for part in vector.split("/")[1:])
-        scope_changed = metrics["S"] == "C"
+        scope_changed = {"C": True, "U": False}[metrics["S"]]
         pr = {"N": 0.85, "L": 0.68 if scope_changed else 0.62, "H": 0.5 if scope_changed else 0.27}[metrics["PR"]]
         w = {k: _CVSS3_WEIGHTS[k][metrics[k]] for k in _CVSS3_WEIGHTS}
     except (KeyError, ValueError):
@@ -149,6 +155,31 @@ def cvss3_base_score(vector: str) -> float | None:
         return 0.0
     raw = impact + exploitability
     return _roundup(min(1.08 * raw, 10) if scope_changed else min(raw, 10))
+
+
+def cvss_base_score(value: object) -> float | None:
+    """Read an explicit base score or compute it from a supported CVSS vector."""
+    if isinstance(value, str) and value.startswith("CVSS:"):
+        return cvss3_base_score(value)
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        score = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return score if 0 <= score <= 10 else None
+
+
+def _osv_base_score(entry: dict) -> float | None:
+    values = [
+        item.get("score")
+        for section in (entry, *(entry.get("affected") or []))
+        for item in (section.get("severity") or [])
+        if isinstance(item, dict)
+        and (str(item.get("type", "")).startswith("CVSS_") or str(item.get("score", "")).startswith("CVSS:"))
+    ]
+    values.append(_severity_of(entry))
+    return max((score for value in values if (score := cvss_base_score(value)) is not None), default=None)
 
 
 def level_from_score(score: float | None) -> str:
@@ -274,6 +305,42 @@ def _import_paths_of(entry: dict) -> list[str]:
     return out
 
 
+def _platforms_of(entry: dict) -> list[str]:
+    """`path: GOOS windows` per vulnerable import, when any import is OS- or arch-limited.
+
+    An import without `goos` is vulnerable on every OS and says so (`any GOOS`), so the
+    lines never suggest a limit the database did not state.
+    """
+    lines: list[str] = []
+    limited = False
+    for affected in entry.get("affected") or []:
+        for item in (affected.get("ecosystem_specific") or {}).get("imports") or []:
+            path = str(item.get("path") or "").strip() or "(package)"
+            goos = [str(v) for v in item.get("goos") or [] if str(v).strip()]
+            goarch = [str(v) for v in item.get("goarch") or [] if str(v).strip()]
+            limited = limited or bool(goos or goarch)
+            parts = [f"GOOS {', '.join(goos)}" if goos else "any GOOS"]
+            if goarch:
+                parts.append(f"GOARCH {', '.join(goarch)}")
+            line = f"{path}: {'; '.join(parts)}"
+            if line not in lines:
+                lines.append(line)
+    return lines if limited else []
+
+
+def _platform_constraints_of(entry: dict) -> list[dict]:
+    """Keep OSV's structured platform limits for safe applicability checks."""
+    out: list[dict] = []
+    for affected in entry.get("affected") or []:
+        for item in (affected.get("ecosystem_specific") or {}).get("imports") or []:
+            goos = sorted({str(v).strip().lower() for v in item.get("goos") or [] if str(v).strip()})
+            goarch = sorted({str(v).strip().lower() for v in item.get("goarch") or [] if str(v).strip()})
+            row = {"path": str(item.get("path") or "").strip(), "goos": goos, "goarch": goarch}
+            if row not in out:
+                out.append(row)
+    return out
+
+
 def _symbols_of(entry: dict) -> list[str]:
     """Vulnerable symbols the database states outright, fully qualified."""
     out: list[str] = []
@@ -357,8 +424,11 @@ def _advisory_from_osv(vuln: dict, package: str, ecosystem: str) -> Advisory:
         fix_refs=_rank_refs(_refs(vuln)), symbols=_symbols_of(vuln),
         fixed_versions=_fixed_versions_of(vuln), affected=_affected_of(vuln),
         import_paths=_import_paths_of(vuln), cwe_ids=_cwes_of(vuln),
+        platforms=_platforms_of(vuln),
+        platform_constraints=_platform_constraints_of(vuln),
         sources=["osv"], severity=_severity_of(vuln),
         severity_level=_severity_level_of(vuln),
+        cvss_score=_osv_base_score(vuln),
     )
 
 
@@ -455,8 +525,11 @@ def from_ghsa(advisory_id: str) -> Advisory | None:
         fix_refs=_rank_refs(_refs(data)), symbols=_symbols_of(data),
         fixed_versions=_fixed_versions_of(data), affected=_affected_of(data),
         import_paths=_import_paths_of(data), cwe_ids=_cwes_of(data),
+        platforms=_platforms_of(data),
+        platform_constraints=_platform_constraints_of(data),
         sources=["ghsa"], severity=_severity_of(data),
         severity_level=_severity_level_of(data),
+        cvss_score=_osv_base_score(data),
     )
 
 
@@ -473,11 +546,18 @@ def from_nvd(cve_id: str, api_key: str | None = None) -> Advisory | None:
     cve = items[0].get("cve") or {}
     descriptions = [d.get("value", "") for d in cve.get("descriptions") or []
                     if d.get("lang") == "en"]
+    cvss_scores = (
+        score
+        for name, metrics in (cve.get("metrics") or {}).items() if name.startswith("cvssMetric")
+        for metric in metrics
+        if (score := cvss_base_score((metric.get("cvssData") or {}).get("baseScore"))) is not None
+    )
     return Advisory(
         advisory_id=cve.get("id", cve_id),
         summary=(descriptions[0] if descriptions else "")[:300],
         details="\n".join(descriptions)[:8000],
         fix_refs=_rank_refs(_refs(cve)), sources=["nvd"],
+        cvss_score=max(cvss_scores, default=None),
     )
 
 
@@ -546,6 +626,8 @@ def collect(
                 merged.aliases.append(alias)
         merged.severity = merged.severity or entry.severity
         merged.severity_level = merged.severity_level or entry.severity_level
+        if entry.cvss_score is not None and (merged.cvss_score is None or entry.cvss_score > merged.cvss_score):
+            merged.cvss_score = entry.cvss_score
         for symbol in entry.symbols:
             if symbol not in merged.symbols:
                 merged.symbols.append(symbol)
@@ -561,6 +643,12 @@ def collect(
         for fixed in entry.fixed_versions:
             if fixed not in merged.fixed_versions:
                 merged.fixed_versions.append(fixed)
+        for line in entry.platforms:
+            if line not in merged.platforms:
+                merged.platforms.append(line)
+        for row in entry.platform_constraints:
+            if row not in merged.platform_constraints:
+                merged.platform_constraints.append(row)
         if not merged.affected and entry.affected:
             merged.affected = list(entry.affected)
         merged.sources.extend(s for s in entry.sources if s not in merged.sources)

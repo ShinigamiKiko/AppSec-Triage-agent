@@ -117,8 +117,12 @@ class LSPService:
         spec = self.cfg.servers.get(language) or {}
         if not spec.get("command"):
             return f"no {language} server configured in lsp.yaml"
-        if self._client(language) is None:
+        client = self._client(language)
+        if client is None:
             return f"the {language} language server failed to start (see the warning above; try `appsec-triage doctor`)"
+        if client.warmup is not None and client.supports("workspaceSymbolProvider") and not client.index_ready:
+            return (f"the {language} language server started but its workspace index did not become ready; "
+                    "install the project's dependencies and inspect the LSP log instead of accepting partial answers")
         return None
 
     def _client(self, language: str) -> LSPClient | None:
@@ -164,19 +168,37 @@ class LSPService:
         return sorted(found)
 
     def _warmup_file(self, language: str, spec: dict) -> tuple[Path, str] | None:
-        """One project file of this language, opened before the index probe."""
+        """Prefer a production source file: a config-only warmup leaves phpactor's index empty."""
         import os
+        import re
 
         suffixes = tuple(s.lower() for s in spec.get("extensions") or [])
         if not suffixes or not self.roots:
             return None
-        skip = {"node_modules", "vendor", ".git", "dist", "build", "__pycache__", ".venv", "venv"}
+        skip = {"node_modules", "vendor", ".git", "dist", "build", "__pycache__", ".venv", "venv", "var"}
+        source_dirs = {"src", "app", "lib", "internal", "cmd", "server"}
+        fallback = None
         for parent, dirnames, filenames in os.walk(self.roots[0]):
-            dirnames[:] = sorted(d for d in dirnames if d not in skip and not d.startswith("."))
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in skip and not d.startswith(".") and not d.lower().startswith("appsec-out")
+            )
             for name in sorted(filenames):
-                if name.lower().endswith(suffixes):
-                    return Path(parent) / name, spec.get("language_id", language)
-        return None
+                if not name.lower().endswith(suffixes):
+                    continue
+                path = Path(parent) / name
+                fallback = fallback or path
+                if not source_dirs & {part.lower() for part in path.relative_to(self.roots[0]).parts[:-1]}:
+                    continue
+                if language == "php":
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if not re.search(r"\b(?:class|interface|trait|enum)\s+\w+", text):
+                        continue
+                return path, spec.get("language_id", language)
+        return (fallback, spec.get("language_id", language)) if fallback is not None else None
 
     def _resolve_path(self, file_path: str) -> Path | None:
         rel = Path(file_path.replace("\\", "/"))
@@ -308,8 +330,9 @@ class LSPService:
         out: list[Location] = []
         for item in items[: self.cfg.max_callers]:
             loc = self._to_location(item, client.path_map)
-            if loc and loc.line != line_no:
+            if loc and (loc.line != line_no or uri_to_path(item["uri"], client.path_map) != path):
                 loc.symbol = loc.symbol or via
+                loc.call_source = via
                 out.append(loc)
         return out
 

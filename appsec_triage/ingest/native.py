@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import CodeContext, DependencyInfo, Finding, Severity, TraceStep
+from ..sca.advisories import cvss_base_score
 
 _ALIASES = {
     "finding_id": ("finding_id", "id", "uuid", "key", "issue_id"),
@@ -109,11 +110,19 @@ def _to_finding(obj: dict[str, Any], fallback_id: str) -> Finding:
             reachability=(str(v) if (v := raw_dependency.get("reachability")) else None),
             call_site=(str(v) if (v := raw_dependency.get("call_site")) else None),
             call_line=(str(v) if (v := raw_dependency.get("call_line")) else None),
+            distribution=(str(v) if (v := raw_dependency.get("distribution")) else None),
+            distribution_status=(str(v) if (v := raw_dependency.get("distribution_status")) else None),
+            cvss_score=cvss_base_score(raw_dependency.get("cvss_score")),
         )
+
+    kind = obj.get("kind")
+    if kind not in ("weakness", "dependency", "misconfiguration", "license", "business_logic"):
+        kind = "weakness"
 
     return Finding(
         finding_id=str(_pick(obj, "finding_id") or fallback_id),
         scanner=str(_pick(obj, "scanner") or "native"),
+        kind=kind,
         rule_id=(str(v) if (v := _pick(obj, "rule_id")) else None),
         cwe=_normalize_cwe(_pick(obj, "cwe")),
         title=(str(v) if (v := _pick(obj, "title")) else None),

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import re
 import select
 import statistics
 import subprocess
@@ -57,6 +58,7 @@ class Location:
     line: int
     text: str = ""
     symbol: str = ""
+    call_source: str = ""
 
     def __str__(self) -> str:
         return f"{self.file_path}:{self.line}  |  {self.text}".rstrip()
@@ -445,24 +447,53 @@ class LSPClient:
         return bool(self.capabilities.get(capability))
 
     def _await_index(self) -> None:
-        """Wait until the server can actually answer, not just until it started."""
+        """Check that workspace symbol search can return an indexed declaration."""
+        self.index_ready = False
         if not self.supports("workspaceSymbolProvider"):
             return
+        queries = ("a", "")
+        expected_uri = None
+        if self.warmup and self.warmup[1] == "php":
+            path, _ = self.warmup
+            uri = path_to_uri(path, self.path_map)
+            if uri in self._opened:
+                try:
+                    with path.open(encoding="utf-8", errors="replace") as source:
+                        declaration = re.search(
+                            r"\b(?:class|interface|trait|enum)\s+(\w+)", source.read(MAX_OPEN_BYTES)
+                        )
+                except OSError:
+                    declaration = None
+                if declaration:
+                    queries = (declaration[1],)
+                    expected_uri = unquote(uri)
+
         deadline = time.monotonic() + self.index_timeout_s
         attempt = 0
+        status = "сервер не вернул результат"
         while time.monotonic() < deadline:
-            if (self._request("workspace/symbol", {"query": "a"}, timeout=10, track=False)
-                    or self._request("workspace/symbol", {"query": ""}, timeout=10, track=False)):
-                self.index_ready = True
-                return
+            for query in queries:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                symbols = self._request("workspace/symbol", {"query": query}, timeout=min(10, remaining), track=False)
+                if symbols:
+                    if expected_uri is None or any(
+                        unquote((symbol.get("location") or {}).get("uri") or "") == expected_uri
+                        for symbol in symbols if isinstance(symbol, dict)
+                    ):
+                        self.index_ready = True
+                        log.info("LSP %s: workspace/symbol нашёл символ по запросу %r%s", self.command[0], query,
+                                 f" в {self.warmup[0].name}" if expected_uri else "")
+                        return
+                    status = f"по запросу {query!r} найдены только символы из других файлов"
+                elif symbols == []:
+                    status = f"по запросу {query!r} получен пустой список"
             attempt += 1
-            time.sleep(min(0.5 * attempt, 3.0))
-        log.error(
-            "LSP %s: индекс пуст через %.0f с — ответы о коде будут неполными. Частые причины: "
-            "не установлены зависимости (node_modules/vendor), проект на /mnt/c под WSL, "
-            "у сервера нет открытого файла проекта",
-            self.command[0],
-            self.index_timeout_s,
+            time.sleep(min(0.5 * attempt, 3.0, max(0.0, deadline - time.monotonic())))
+        log.warning(
+            "LSP %s: проверка workspace/symbol за %.0f с не подтвердила готовность индекса (%s)",
+            self.command[0], self.index_timeout_s, status,
         )
 
     def stop(self) -> None:

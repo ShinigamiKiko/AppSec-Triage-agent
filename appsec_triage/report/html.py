@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -77,7 +79,7 @@ _LIGHT = """color-scheme:light;--bg:#fff;--fg:#16181d;--muted:#5d6570;--line:#e3
 --confirmed:#c0392b;--unknown:#9a6700;--fp:#1a7f37;--accent:#2b6cb0;
 --yes-bg:#ffebe9;--no-bg:#dafbe1;--maybe-bg:#fff8c5;--info-bg:#ddf4ff;--info-fg:#0969da;--chip-bg:#eef1f4;
 --row-yes:#fff7f6;--row-no:#f6fff8;--row-maybe:#fffdf2;--row-hover:#f2f5f8;--head-bg:#f3f5f7;--line-strong:#cfd6dd;
---on-kind:#fff;--k-sca:#0f766e;--k-sast:#7c3aed;--k-config:#64748b;--k-license:#b45309"""
+--on-kind:#fff;--k-sca:#0f766e;--k-sast:#7c3aed;--k-config:#64748b;--k-license:#b45309;--k-business:#c2410c"""
 
 _DARK = """color-scheme:dark;--bg:#14161a;--fg:#e8eaed;--muted:#9aa3af;
 --line:#2a2f37;--card:#1b1e24;--confirmed:#ff7b70;--unknown:#e2b33c;--fp:#5fcf8e;--accent:#6aa9f0;
@@ -85,7 +87,7 @@ _DARK = """color-scheme:dark;--bg:#14161a;--fg:#e8eaed;--muted:#9aa3af;
 --info-bg:rgba(106,169,240,.16);--info-fg:#8cbcf5;--chip-bg:rgba(255,255,255,.08);
 --row-yes:rgba(255,123,112,.06);--row-no:rgba(95,207,142,.04);--row-maybe:rgba(226,179,60,.05);
 --row-hover:rgba(255,255,255,.05);--head-bg:#1d2127;--line-strong:#3a414b;
---on-kind:#0b0d10;--k-sca:#2dd4bf;--k-sast:#a78bfa;--k-config:#94a3b8;--k-license:#fbbf24"""
+--on-kind:#0b0d10;--k-sca:#2dd4bf;--k-sast:#a78bfa;--k-config:#94a3b8;--k-license:#fbbf24;--k-business:#fb923c"""
 
 _THEME_CSS = (
     f":root{{{_LIGHT}}}"
@@ -148,12 +150,14 @@ details.k-dependency{border-bottom:4px solid var(--k-sca)}
 details.k-weakness{border-bottom:4px solid var(--k-sast)}
 details.k-misconfiguration{border-bottom:4px solid var(--k-config)}
 details.k-license{border-bottom:4px solid var(--k-license)}
+details.k-business_logic{border-bottom:4px solid var(--k-business)}
 .ktag{font-size:.68rem;font-weight:800;letter-spacing:.08em;padding:.12rem .5rem;border-radius:4px;
 color:var(--on-kind);white-space:nowrap;margin-left:auto}
 .ktag.k-dependency,.kfoot.k-dependency{background:var(--k-sca)}
 .ktag.k-weakness,.kfoot.k-weakness{background:var(--k-sast)}
 .ktag.k-misconfiguration,.kfoot.k-misconfiguration{background:var(--k-config)}
 .ktag.k-license,.kfoot.k-license{background:var(--k-license)}
+.ktag.k-business_logic,.kfoot.k-business_logic{background:var(--k-business)}
 .kfoot{margin:.9rem -.9rem -.9rem;padding:.35rem .9rem;color:var(--on-kind);font-size:.75rem;font-weight:700;
 letter-spacing:.04em}
 .kfoot span{font-weight:400;opacity:.9;margin-left:.4rem}
@@ -425,6 +429,7 @@ _KINDS = (
 _KIND_TAG = {
     "dependency": ("SCA", "уязвимость в зависимости: доходит ли до неё этот проект"),
     "weakness": ("SAST", "код проекта: является ли отмеченное место дефектом"),
+    "business_logic": ("БИЗНЕС-ЛОГИКА", "проверка объектного доступа, авторизации и криптографических алгоритмов"),
     "misconfiguration": ("CONFIG", "конфигурация образа или окружения"),
     "license": ("ЛИЦЕНЗИЯ", "опасная лицензия: не уязвимость, а юридический риск"),
 }
@@ -451,7 +456,7 @@ def _kind_of(r: TriageRecord) -> str:
     means re-deciding which question you are looking at on every row.
     """
     kind = (getattr(r, "kind", "") or "").strip()
-    if kind in ("dependency", "weakness", "misconfiguration", "license"):
+    if kind in ("dependency", "weakness", "business_logic", "misconfiguration", "license"):
         return kind
     return "dependency" if (r.sca and r.sca.package) else "weakness"
 
@@ -477,6 +482,10 @@ def _priority(r: TriageRecord) -> tuple[int, str, list[str]]:
     severity = (r.severity.value if r.severity else "unknown")
     severe = severity in _SEVERE
     signals = [f"серьёзность: {severity}"]
+
+    if answer == "false_positive" and r.verdict.requires_human_review:
+        signals.append("закрытие ожидает проверки человеком")
+        return (2, "P2", signals) if severe else (3, "P3", signals)
 
     if r.sca is not None and r.sca.priority and answer == "false_positive":
         signals.append(f"закрыто: {r.sca.policy or 'проверка'}; рекомендация по обновлению — {r.sca.priority}")
@@ -529,6 +538,8 @@ def _priority_cell(r: TriageRecord) -> str:
 
 def _finding_row(r: TriageRecord, *, russian: bool = False) -> str:
     answer, css = _ANSWER.get(r.verdict.verdict.value, ("—", "maybe"))
+    if r.verdict.verdict is VerdictLabel.false_positive and r.verdict.requires_human_review:
+        answer, css = "FP · на проверке", "maybe"
     if r.sca and r.sca.package:
         what = f"<strong>{_e(r.sca.package)}</strong>"
         if r.sca.installed_version:
@@ -543,6 +554,13 @@ def _finding_row(r: TriageRecord, *, russian: bool = False) -> str:
     else:
         what = f"<strong>{_e(r.cwe or r.rule_id or '—')}</strong>"
         kind = _e(r.rule_id or "код проекта")
+        if r.kind == "business_logic":
+            category = {"CWE-639": "IDOR / BOLA", "CWE-862": "Авторизация",
+                        "CWE-863": "Авторизация", "CWE-328": "Хеширование",
+                        "CWE-916": "Хеширование паролей"}.get(r.cwe, r.cwe or "Проверка")
+            what = f"<strong>{_e(category)}</strong>"
+            if r.trace and r.trace[0].message:
+                kind = _e(r.trace[0].message)
     note = _e(r.sca.outcome_note) if r.sca and r.sca.outcome_note else _e(r.verdict.reason)
     return (
         f"<tr class='{css}'>"
@@ -559,33 +577,37 @@ def _finding_row(r: TriageRecord, *, russian: bool = False) -> str:
 
 
 def _kind_counts(records) -> str:
-    """Verdicts of one half, so each section carries its own score."""
-    tally = {"confirmed": 0, "unknown": 0, "false_positive": 0}
-    for r in records:
-        tally[r.verdict.verdict.value] = tally.get(r.verdict.verdict.value, 0) + 1
+    tally = Counter(r.verdict.verdict for r in records)
+    pending = sum(1 for r in records if r.verdict.verdict is VerdictLabel.false_positive
+                  and r.verdict.requires_human_review)
     return (f"<span class='tally yes'>{tally['confirmed']} подтверждено</span>"
-            f"<span class='tally maybe'>{tally['unknown']} человеку</span>"
-            f"<span class='tally no'>{tally['false_positive']} закрыто</span>"
+            f"<span class='tally maybe'>{tally['unknown']} не решено</span>"
+            f"<span class='tally no'>{tally['false_positive'] - pending} закрыто автоматически</span>"
+            f"<span class='tally maybe'>{pending} FP на проверке</span>"
             f"<span class='tally total'>{len(records)} всего</span>")
+
+
+def _finding_table(records: list[TriageRecord], *, russian: bool) -> str:
+    cols = "".join(f'<col style="width:{width}%">' for _, width in _TABLE_COLUMNS)
+    heads = "".join(f"<th>{name}</th>" for name, _ in _TABLE_COLUMNS)
+    rows = "".join(_finding_row(r, russian=russian) for r in records)
+    return (f'<table class="findings"><colgroup>{cols}</colgroup><thead><tr>{heads}</tr></thead>'
+            f"<tbody>{rows}</tbody></table>")
 
 
 def _summary_table(run: TriageRun, *, russian: bool = False) -> str:
     """One table per kind of finding, in the order a queue should be worked."""
-    ordered = sorted(run.records, key=lambda r: (_priority(r)[0], r.file_path or ""))
-    cols = "".join(f'<col style="width:{width}%">' for _, width in _TABLE_COLUMNS)
-    heads = "".join(f"<th>{name}</th>" for name, _ in _TABLE_COLUMNS)
+    ordered = sorted(run.in_scope, key=lambda r: (_priority(r)[0], r.file_path or ""))
     blocks = []
     for kind, heading, subtitle in _KINDS:
         part = [r for r in ordered if _kind_of(r) == kind]
         if not part:
             continue
-        rows = "".join(_finding_row(r, russian=russian) for r in part)
         blocks.append(
             f'<h2 id="table-{kind}">{heading}</h2>'
             f'<p class="section-note">{subtitle}</p>'
             f'<div class="tallies">{_kind_counts(part)}</div>'
-            f'<table class="findings"><colgroup>{cols}</colgroup><thead><tr>{heads}</tr></thead>'
-            f"<tbody>{rows}</tbody></table>"
+            + _finding_table(part, russian=russian)
         )
     return "".join(blocks)
 
@@ -685,6 +707,8 @@ def _why_html(r: TriageRecord, *, russian: bool = False) -> str:
             body += f"<p><b>{_e(_OUTCOMES.get(sca.outcome, sca.outcome))}</b></p>"
         if sca.outcome_note:
             body += f'<p class="note">{_e(sca.outcome_note)}</p>'
+        if sca.dependency_context:
+            step("Контекст Go SCA", f"<pre>{_e(sca.dependency_context)}</pre>", "audit")
         if sca.call_sites:
             sites = "".join(f"<li><code>{_e(s)}</code></li>" for s in sca.call_sites[:6])
             body += f"<ul>{sites}</ul>"
@@ -819,6 +843,13 @@ def _record_html(r: TriageRecord, *, russian: bool = False) -> str:
     ]
     if r.latency_ms:
         meta.append(f"время модели: {r.latency_ms / 1000:.0f} с")
+    if r.token_budget:
+        budget = r.token_budget
+        meta.append(f"токены по находке: {_e(budget.get('charged'))} / {_e(budget.get('limit'))}")
+        if budget.get("estimated"):
+            meta.append(f"из них без статистики провайдера: {_e(budget['estimated'])}")
+        if budget.get("refused"):
+            meta.append("следующий запрос не поместился в лимит")
     if r.cost_usd:
         meta.append(f"стоимость: ${r.cost_usd:.5f}")
     parts.append('<div class="meta">' + "".join(f"<span>{m}</span>" for m in meta) + "</div>")
@@ -870,32 +901,78 @@ def _image_hygiene_html(run: TriageRun) -> str:
     )
 
 
-def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = False) -> str:
-    counts = run.counts()
-    total = len(run.records) or 1
-    overridden = sum(1 for r in run.records if r.overrides)
-    review = sum(1 for r in run.records if r.verdict.requires_human_review)
+def _business_logic_html(run: TriageRun | None, warnings: Sequence[str], *,
+                         russian: bool, password_hashers: Sequence[dict]) -> str:
+    parts = ['<section id="business-logic"><h2>Бизнес-логика</h2>',
+             '<p class="section-note">Статическая проверка объектного доступа (IDOR), '
+             'авторизации и применения алгоритмов хеширования.</p>']
+    if warnings:
+        items = "".join(f"<li>{_e(warning)}</li>" for warning in warnings)
+        parts.append(f'<div class="cov warn"><strong>Ограничения проверки</strong><ul>{items}</ul></div>')
+    if password_hashers:
+        rows = []
+        for item in password_hashers:
+            location = f"{item['file_path']}:{item['line']}"
+            rows.append(f"<tr><td>{_e(item['environment'])}</td><td>{_e(item['user_class'])}</td>"
+                        f"<td>{_e(item['algorithm'])}</td><td>{_e(location)}</td></tr>")
+        parts.append("<h3>Настройки хеширования паролей Symfony</h3><table><thead><tr>"
+                     "<th>Окружение</th><th>Класс пользователя</th><th>Алгоритм в конфигурации</th>"
+                     "<th>Объявление</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+    if run is None:
+        parts.append("<p>Проверка бизнес-логики не запускалась.</p>")
+    elif not run.records:
+        parts.append("<p>Кандидатов для статической проверки не обнаружено.</p>")
+    else:
+        skipped, checked = [], []
+        for record in run.records:
+            if record.decided_by in {"scope", "error"} or record.error:
+                skipped.append(record)
+            else:
+                checked.append(record)
+        checked.sort(key=lambda r: (_priority(r)[0], r.file_path, r.start_line or 0))
+        parts.append(f'<p>Кандидатов {len(run.records)} · разобрано моделью {run.triaged_count}'
+                     f' · без оценки {len(skipped)}</p>')
+        if skipped:
+            gaps = "".join(f"<li>{_e(_location(r))} · {_e(r.error or r.verdict.reason)}</li>" for r in skipped)
+            parts.append(f'<details><summary>Кандидаты без оценки</summary><ul>{gaps}</ul></details>')
+        if checked:
+            parts.append(f'<div class="tallies">{_kind_counts(checked)}</div>')
+            parts.append(_finding_table(checked, russian=russian))
+            parts.extend(_record_html(r, russian=russian) for r in checked)
+    return "".join(parts) + "</section>"
 
-    scoped_out = sum(v for v in run.scope_excluded.values())
+
+def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = False,
+           business_logic: TriageRun | None = None, business_warnings: Sequence[str] = (),
+           password_hashers: Sequence[dict] = ()) -> str:
+    counts = run.counts()
+    total = len(run.records)
+    overridden = sum(1 for r in run.records if r.overrides)
+    in_scope = run.in_scope
+    review = sum(r.verdict.requires_human_review for r in in_scope)
+    excluded = [r for r in run.records if r.decided_by == "scope"]
     cards = [
-        ("Находок", len(run.records), ""),
+        ("Находок SAST/SCA", total, ""),
         ("Разобрано моделью", run.triaged_count, ""),
         ("Подтверждено", counts["confirmed"], "confirmed"),
         ("Не решено", counts["unknown"], "unknown"),
-        ("Закрыто автоматически", counts["false_positive"], "false_positive"),
+        ("Закрыто автоматически", run.auto_closed, "false_positive"),
+        ("Подходят для авторешения", run.auto_eligible, ""),
+        ("Без человека среди подходящих", f"{run.auto_decided_eligible}/{run.auto_eligible} ({run.auto_decision_pct:g}%)", ""),
+        ("FP на проверке", run.false_positive_pending_review, "unknown"),
         ("На человека", review, ""),
-        ("Решено без человека", f"{100 * (len(run.records) - review) / total:.0f}%", ""),
-        ("Шума убрано", f'{100 * counts["false_positive"] / total:.0f}%', ""),
+        ("Решено без человека", f"{100 * (len(in_scope) - review) / (len(in_scope) or 1):.0f}%", ""),
+        ("Шума убрано", f"{run.noise_reduction_pct:g}%", ""),
     ]
-    if scoped_out:
-        cards.append(("Вне области", scoped_out, ""))
+    if excluded:
+        cards.append(("Вне области", len(excluded), ""))
     cards_html = "".join(
         f'<div class="card"><div class="n {cls}">{_e(n)}</div><div class="l">{_e(label)}</div></div>'
         for label, n, cls in cards
     )
 
     by_cwe: dict[str, dict[str, int]] = {}
-    for r in run.records:
+    for r in in_scope:
         b = by_cwe.setdefault(r.cwe or "без CWE", {"confirmed": 0, "unknown": 0, "false_positive": 0})
         b[r.verdict.verdict.value] += 1
     rows = "".join(
@@ -904,7 +981,7 @@ def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = Fa
         for cwe, b in sorted(by_cwe.items(), key=lambda kv: -sum(kv[1].values()))
     )
 
-    ordered = sorted(run.records, key=lambda r: (_ORDER[r.verdict.verdict], -r.verdict.confidence))
+    ordered = sorted(in_scope, key=lambda r: (_ORDER[r.verdict.verdict], -r.verdict.confidence))
     parts = []
     for kind, heading, _subtitle in _KINDS:
         section = [r for r in ordered if _kind_of(r) == kind]
@@ -913,6 +990,9 @@ def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = Fa
         parts.append(f'<h2 id="cards-{kind}">{heading} — подробно</h2>')
         parts.extend(_record_html(r, russian=russian) for r in section)
     findings_html = "".join(parts)
+    if excluded:
+        items = "".join(f"<li>{_e(_location(r))} · {_e(r.verdict.reason)}</li>" for r in excluded)
+        findings_html += f"<details><summary>Вне области проверки ({len(excluded)})</summary><ul>{items}</ul></details>"
 
     coverage_html = _coverage_html(run)
     generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -932,16 +1012,19 @@ def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = Fa
 <div class="cards">{cards_html}</div>
 {upgrades_mod.render_html(upgrades_mod.plan(run.records))}
 <h2>По CWE</h2>
-<table><thead><tr><th>CWE</th><th>Подтверждено</th><th>Не решено</th><th>Закрыто</th><th>Всего</th></tr></thead>
+<table><thead><tr><th>CWE</th><th>Подтверждено</th><th>Не решено</th><th>Вердикт FP</th><th>Всего</th></tr></thead>
 <tbody>{rows}</tbody></table>
 {_summary_table(run, russian=russian)}
+{_business_logic_html(business_logic, business_warnings, russian=russian, password_hashers=password_hashers)}
 {findings_html}
 </main></body></html>"""
 
 
 def write(run: TriageRun, path: Path, *, title: str = "SAST LLM Triage",
-          russian: bool = False) -> Path:
+          russian: bool = False, business_logic: TriageRun | None = None,
+          business_warnings: Sequence[str] = (), password_hashers: Sequence[dict] = ()) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(run, title=title, russian=russian), encoding="utf-8")
+    path.write_text(render(run, title=title, russian=russian, business_logic=business_logic,
+                           business_warnings=business_warnings, password_hashers=password_hashers), encoding="utf-8")
     return path

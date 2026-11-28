@@ -50,15 +50,9 @@ def measure(kind: str) -> Iterator[None]:
 
 def carry(function: Callable[..., T]) -> Callable[..., T]:
     """`function` for a worker thread, its time added to the finding that handed it over."""
-    timings = _CURRENT.get()
-    if timings is None:
-        return function
+    context = contextvars.copy_context()
 
     def run(*args, **kwargs):
-        token = _CURRENT.set(timings)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _CURRENT.reset(token)
+        return context.copy().run(function, *args, **kwargs)
 
     return run

@@ -48,7 +48,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(f"→ manifest: {manifest}", file=sys.stderr)
     for r in results:
         if r.ok and r.output_path: print(r.output_path)
-    return 0 if any(r.ok for r in results) else 1
+    return 0 if results and all(r.ok for r in results) else 1
 
 
 def _prepare_sbom(target: Path, scan_dir: Path, given: str | None) -> Path | None:
@@ -113,12 +113,12 @@ def _install_dependencies(target: Path) -> Path:
 
 def cmd_run(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
+    original_target = target
     out = Path(args.out).resolve()
     if not getattr(args, "no_preflight", False):
-        from ...config import load_pipeline_config, load_provider_config
+        from ...config import load_provider_config
         from ..common import node_modules_problem, preflight_provider
-        cfg = load_pipeline_config(getattr(args, "config", None))
-        provider_cfg = load_provider_config(getattr(args, "provider", None) or cfg.provider)
+        provider_cfg = load_provider_config()
         if problem := preflight_provider(provider_cfg):
             print(f"error: {problem}", file=sys.stderr)
             return 2
@@ -147,14 +147,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         if sbom_file:
             args.sbom = str(sbom_file)
         if not wolfee_report.is_file():
+            if sbom_file is None and not getattr(args, "allow_partial", False):
+                print("error: SBOM обязателен для полного SCA; исправьте cdxgen или явно используйте --allow-partial", file=sys.stderr)
+                return 2
             deps_file = scan_dir / "dependencies.json"
             if cmd_sbom(argparse.Namespace(target=target, out=deps_file,
                                            sbom=str(sbom_file) if sbom_file else None,
                                            limit=0)) != 0:
+                if not getattr(args, "allow_partial", False):
+                    print("error: зависимости не разобраны; прогон остановлен до triage. "
+                          "Для явно деградированного отчёта используйте --allow-partial", file=sys.stderr)
+                    return 2
                 print("  ! зависимости не разобраны — триаж пойдёт только по находкам сканеров", file=sys.stderr)
     if not getattr(args, "govulncheck", None):
         _go_call_graph(args, target, out)
     args.scan_dir = scan_dir
+    if target != original_target:
+        args.dependency_manifest_root = original_target
     return run_triage(args, scan_dir, out, [target])
 
 

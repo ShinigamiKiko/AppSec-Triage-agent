@@ -364,19 +364,22 @@ class DependencyGraph:
         return cls({}, set(), set())
 
     @classmethod
-    def from_project(cls, root: Path | str, document: dict | None = None) -> DependencyGraph:
-        """cdxgen, and nothing else — or the SBOM the run already produced."""
+    def from_project(cls, root: Path | str, document: dict | None = None, *,
+                     manifest_root: Path | None = None) -> DependencyGraph:
+        """Read the installed tree's SBOM alongside the project's dependency declarations."""
         root = Path(root)
+        manifest_root = Path(manifest_root) if manifest_root is not None else root
+        prepared_copy = manifest_root != root
         if document is not None:
             graph = cls._from_sbom(document)
             # Lock files first: a package the SBOM left out but the lock file has can
             # then still be one of the roots the manifests name.
-            graph.adopt_lockfile_edges(root)
-            graph.trust_manifests(root)
+            graph.adopt_lockfile_edges(manifest_root, include_missing_npm_edges=prepared_copy)
+            graph.trust_manifests(manifest_root)
             log.info("dependency graph from the run's SBOM: %d components", len(graph))
             return graph
         if not sbom_mod.available():
-            if (from_lock := cls.from_lockfile(root)) is not None:
+            if (from_lock := cls.from_lockfile(manifest_root)) is not None:
                 return from_lock
             graph = cls.empty()
             graph.problem = ("cdxgen не установлен — граф зависимостей построить нечем, "
@@ -386,6 +389,9 @@ class DependencyGraph:
 
         document, problem = sbom_mod.generate(root)
         if document is None:
+            if prepared_copy and (from_lock := cls.from_lockfile(manifest_root)) is not None:
+                log.info("cdxgen did not produce an SBOM, using the original lockfile graph: %s", problem)
+                return from_lock
             graph = cls.empty()
             graph.problem = problem
             log.warning("%s", problem)
@@ -396,8 +402,8 @@ class DependencyGraph:
             graph.problem = f"cdxgen отработал, но компонентов в SBOM нет ({root})"
             log.warning("%s", graph.problem)
             return graph
-        graph.adopt_lockfile_edges(root)
-        graph.trust_manifests(root)
+        graph.adopt_lockfile_edges(manifest_root, include_missing_npm_edges=prepared_copy)
+        graph.trust_manifests(manifest_root)
         log.info("dependency graph from cdxgen: %d components, %d direct",
                  len(graph), len(graph._roots) + len(graph._dev_roots))
         return graph
@@ -440,13 +446,14 @@ class DependencyGraph:
         log.info("dependency graph from the lock file: %d packages", len(graph))
         return graph
 
-    def adopt_lockfile_edges(self, root: Path) -> None:
-        """Take the edges from the lock files for every package the SBOM gave none.
+    def adopt_lockfile_edges(self, root: Path, *, include_missing_npm_edges: bool = False) -> None:
+        """Fill gaps in the SBOM with dependency edges from the lockfiles.
 
         Without an installed tree cdxgen can hang every package off the root;
         then nothing is transitive and nothing can be told apart as dev-only. The
         SBOM can also carry one ecosystem's edges and not another's (npm edges, no
-        composer ones): each package is filled on its own, not all or nothing.
+        composer ones): each package is filled on its own. An SBOM from a prepared
+        copy can contain partial npm edges when private packages were skipped.
         """
         nodes = lockfile_nodes(root)
         if not nodes:
@@ -461,9 +468,12 @@ class DependencyGraph:
             if mine is None:
                 self._nodes[name] = node
                 adopted += 1
-            elif not mine.requires and node.requires:
-                mine.requires = dict(node.requires)
-                adopted += 1
+            elif not mine.requires or (include_missing_npm_edges and node.ecosystem == "npm"):
+                missing = {dependency: version for dependency, version in node.requires.items()
+                           if dependency not in mine.requires}
+                if missing:
+                    mine.requires.update(missing)
+                    adopted += 1
         if not adopted:
             return
         self._parents = {}

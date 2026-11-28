@@ -1,26 +1,18 @@
-# Opengrep — быстрый дополнительный проход по проекту на любом языке. Идёт ПЕРВЫМ,
-# ДО сканера самого языка (Psalm для PHP, CodeQL для Go, JS/TS и остальных),
-# и ничего из них не заменяет.
+# Opengrep — базовый сканер для любого проекта. Composer дополнительно требует
+# Psalm; остальные поддерживаемые экосистемы — CodeQL (см. scanners/selection.py).
+# Находки Opengrep внутри production-области подтверждает модель.
 #
-# Шаблоны и taint внутри одного файла: находит за секунды то, что видно в одном
-# месте, включая шаблоны и конфиги. Межфункциональный поток данных остаётся за
-# Psalm и CodeQL.
-# Каждая находка Opengrep уходит модели на подтверждение — детерминированные
-# пред-проверки (секреты, эвристики, правила деплоя) её не закрывают.
-#
-# Правила — те же пакеты, что в ручном запуске:
-#   opengrep scan --config p/security-audit --config p/owasp-top-ten ...
-# В образе они скачаны на сборке в /opt/opengrep-rules (скан не ходит в сеть).
-# Плюс каталог php/ — правила из opengrep-rules, которых в пакетах нет (см. Dockerfile).
-# Без образа можно указать сами пакеты: rules: [p/security-audit, p/owasp-top-ten]
-# — тогда Opengrep скачает их при каждом скане.
+# Пакеты security-audit и owasp-top-ten, плюс 24 PHP-правила из pinned
+# opengrep/opengrep-rules, лежат в репозитории и работают без сети.
+# local_rules_dir разрешается относительно configs/, поэтому запуск не зависит от cwd.
 mode: native
 binary:
   - opengrep
   - /usr/local/bin/opengrep
+local_rules_dir: opengrep-rules
 rules:
-  - /opt/opengrep-rules/security-audit.yaml
-  - /opt/opengrep-rules/owasp-top-ten.yaml
-  - /opt/opengrep-rules/php        # Symfony, Laravel, Doctrine и PHP-правила, которых нет в пакетах
+  - security-audit.yaml
+  - owasp-top-ten.yaml
+  - php        # Symfony, Laravel, Doctrine и PHP-правила, которых нет в пакетах
 per_file_timeout_s: 30        # секунд на правило в одном файле
 timeout_s: 900

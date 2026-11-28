@@ -55,6 +55,8 @@ class ImageFacts:
     tree: str = "unknown"
     detail: str = ""
     start_command: str = ""
+    builder_packages: set[str] = field(default_factory=set)
+    final_packages: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -141,11 +143,30 @@ def image_facts(root: Path) -> ImageFacts:
         return True, env_prod or all(_PROD_FLAGS.search(l) for l in runs) or any(
             re.search(r"\bnpm\s+prune\b|\byarn\s+workspaces\s+focus\b.*--production", l) for l in body)
 
+    def package_names(body: list[str]) -> set[str]:
+        """Best-effort names from explicit OS package-manager install commands."""
+        names: set[str] = set()
+        pattern = re.compile(r"\b(?:apt-get|apt|apk|yum|dnf)\s+(?:install|add)\b([^;&|]+)", re.IGNORECASE)
+        for line in body:
+            match = pattern.search(line)
+            if not match:
+                continue
+            for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9+_.:@/-]*", match.group(1)):
+                if token.lower() not in {"y", "yes", "no-install-recommends", "no-cache", "update"}:
+                    names.add(token.lower())
+        return names
+
     installed, pruned = installs(final)
+    final_packages = package_names(final)
+    builder_packages: set[str] = set()
+    for _, body in stages[:-1]:
+        builder_packages.update(package_names(body))
+    builder_packages.difference_update(final_packages)
     if installed:
         tree = "production" if pruned else "full"
         return ImageFacts(tree, f"{path.name}: рабочая стадия сама ставит зависимости"
-                          + (" без dev-пакетов" if pruned else " вместе с dev-пакетами"), start)
+                          + (" без dev-пакетов" if pruned else " вместе с dev-пакетами"), start,
+                          builder_packages, final_packages)
     copies = [l for l in final if l.upper().startswith("COPY") and re.search(r"node_modules|vendor", l)]
     if copies:
         source = re.search(r"--from=(\S+)", copies[0])
@@ -154,18 +175,23 @@ def image_facts(root: Path) -> ImageFacts:
         if src_installed:
             tree = "production" if src_pruned else "full"
             return ImageFacts(tree, (f"{path.name}: node_modules копируется из стадии {source.group(1) if source else '?'}, "
-                                     f"где установка {'без' if src_pruned else 'с'} dev-пакетами"), start)
-        return ImageFacts("full", f"{path.name}: рабочая стадия копирует node_modules/vendor целиком", start)
+                                     f"где установка {'без' if src_pruned else 'с'} dev-пакетами"), start,
+                              builder_packages, final_packages)
+        return ImageFacts("full", f"{path.name}: рабочая стадия копирует node_modules/vendor целиком", start,
+                          builder_packages, final_packages)
     if any(l.upper().startswith("COPY") and re.search(r"\s\.\s+\S+|\s\./?\s", l) for l in final):
-        return ImageFacts("unknown", f"{path.name}: рабочая стадия копирует контекст сборки целиком", start)
-    return ImageFacts("none", f"{path.name}: в рабочую стадию установленное дерево не копируется", start)
+        return ImageFacts("unknown", f"{path.name}: рабочая стадия копирует контекст сборки целиком", start,
+                          builder_packages, final_packages)
+    return ImageFacts("none", f"{path.name}: в рабочую стадию установленное дерево не копируется", start,
+                      builder_packages, final_packages)
 
 
 class ProjectShipping:
     """Facts computed once per project root and reused for every package."""
 
-    def __init__(self, root: Path | str, graph=None) -> None:
+    def __init__(self, root: Path | str, graph=None, *, manifest_root: Path | None = None) -> None:
         self.root = Path(root)
+        self.manifest_root = manifest_root if manifest_root is not None else self.root
         self.graph = graph
         self._lock = threading.Lock()
         self._sites: dict[str, list[tuple[str, int]]] | None = None
@@ -177,7 +203,7 @@ class ProjectShipping:
 
     def _manifest(self) -> dict:
         try:
-            return json.loads((self.root / "package.json").read_text(encoding="utf-8", errors="replace"))
+            return json.loads((self.manifest_root / "package.json").read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             return {}
 
@@ -212,7 +238,7 @@ class ProjectShipping:
         if self._declared is None:
             from .graph import declared_dependencies
 
-            self._declared = declared_dependencies(self.root) or (set(), set())
+            self._declared = declared_dependencies(self.manifest_root) or (set(), set())
         return self._declared
 
     def _scan(self) -> dict[str, list[tuple[str, int]]]:
@@ -366,6 +392,12 @@ class ProjectShipping:
         return facts
 
     def _by_scope(self, facts: ShippingFacts) -> ShippingFacts:
+        package = facts.package.lower()
+        if package in self.image.builder_packages and package not in self.image.final_packages:
+            facts.shipped = "build_only"
+            facts.detail = (f"{package} установлен только в builder-стадии Dockerfile и "
+                            "не устанавливается в финальной стадии")
+            return facts
         if facts.scope == "runtime" or facts.declared == "dependencies":
             facts.shipped, facts.where = "runtime", "server"
         elif facts.scope == "dev" or facts.declared == "devDependencies":

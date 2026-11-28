@@ -54,7 +54,7 @@ def load(path: Path) -> list[Finding]:
                 skipped.append(f"{f.name}: {exc}")
         for note in skipped:
             log.warning("ingest: skipped %s", note)
-        if not out:
+        if not out and (skipped or all(f.name == "scan-manifest.json" for f in files)):
             raise IngestError(
                 f"{path}: no findings parsed from {len(files)} file(s). Skipped: " + "; ".join(skipped[:5])
             )

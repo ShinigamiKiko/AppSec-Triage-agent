@@ -57,6 +57,9 @@ class DependencyInfo(BaseModel):
     reachability: str | None = None
     call_site: str | None = None
     call_line: str | None = None
+    distribution: str | None = None
+    distribution_status: str | None = None
+    cvss_score: float | None = Field(default=None, ge=0, le=10)
 
     @property
     def upgrade_target(self) -> str | None:
@@ -92,6 +95,7 @@ class Finding(BaseModel):
 
     finding_id: str
     scanner: str
+    kind: Literal["weakness", "dependency", "misconfiguration", "license", "business_logic"] = "weakness"
     rule_id: str | None = None
     cwe: str | None = Field(default=None, description="Canonical form: 'CWE-798'")
     title: str | None = None
@@ -230,6 +234,9 @@ class Verdict(BaseModel):
     evidence_class: EvidenceClass
     confidence: float = Field(ge=0.0, le=1.0)
     self_reported_confidence: float | None = None
+    model_confidence: float | None = None
+    evidence_confidence: float | None = None
+    decision_confidence: float | None = None
     confidence_band: Literal["high", "medium", "low"] | None = None
     confidence_rationale: str = Field(
         default="",
@@ -289,6 +296,7 @@ class SCASummary(BaseModel):
     priority: str = ""
     policy: str = ""
     open_question: str = ""
+    dependency_context: str = ""
 
 
 class TriageRecord(BaseModel):
@@ -299,7 +307,7 @@ class TriageRecord(BaseModel):
     finding_id: str
     cwe: str | None
     file_path: str
-    kind: Literal["weakness", "dependency", "misconfiguration", "license"] = "weakness"
+    kind: Literal["weakness", "dependency", "misconfiguration", "license", "business_logic"] = "weakness"
     severity: Severity = Severity.unknown
     rule_id: str | None = None
     start_line: int | None = None
@@ -318,6 +326,7 @@ class TriageRecord(BaseModel):
     latency_ms: int | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    token_budget: dict[str, int | bool] | None = None
     cost_usd: float | None = None
     attempts: int = 1
     error: str | None = None

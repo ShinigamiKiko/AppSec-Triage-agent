@@ -42,80 +42,43 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go
     && go version
 
 ARG GOPLS_VERSION=v0.23.0
+ARG GOVULNCHECK_VERSION=v1.1.4
 RUN go install "golang.org/x/tools/gopls@${GOPLS_VERSION}" && gopls version
 
-RUN go install golang.org/x/vuln/cmd/govulncheck@latest \
+RUN go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" \
     && govulncheck -version
 
 RUN npm install -g typescript@5.9.3 typescript-language-server@5.3.0 \
     && typescript-language-server --version \
     && test -f "$(npm root -g)/typescript/lib/tsserver.js"
 
-RUN npm install -g @cyclonedx/cdxgen \
+ARG CDXGEN_VERSION=12.9.0
+RUN npm install -g "@cyclonedx/cdxgen@${CDXGEN_VERSION}" \
     && cdxgen --version
 
 RUN npm install -g yarn@1.22.22 \
     && yarn --version
 
-RUN curl -fsSL https://github.com/phpactor/phpactor/releases/latest/download/phpactor.phar \
+ARG PHPACTOR_VERSION=2026.10.07.0
+RUN curl -fsSL "https://github.com/phpactor/phpactor/releases/download/${PHPACTOR_VERSION}/phpactor.phar" \
         -o /opt/phpactor.phar \
     && chmod +x /opt/phpactor.phar \
     && php /opt/phpactor.phar --version
 
-RUN composer global require "psalm/phar:^6" --no-interaction --no-progress \
+ARG PSALM_VERSION=6.16.1
+RUN composer global require "psalm/phar:${PSALM_VERSION}" --no-interaction --no-progress \
     && ln -sf /opt/composer/vendor/bin/psalm.phar /usr/local/bin/psalm \
     && psalm --version
 
-# Opengrep (patterns + intra-file taint) — runs first on every language, as an extra
-# pass before Psalm/CodeQL, not instead of them. The rule packs are fetched here, at build time, so a scan
-# never needs the network for them (configs/scanners/opengrep.yaml points at them).
+# Opengrep, Psalm and CodeQL are selected as required by APPSEC_ECOSYSTEMS.
+# The two rule packs and pinned PHP rules are bundled in configs/opengrep-rules/ and copied below with the
+# project, so neither the image build nor a scan downloads them.
 ARG OPENGREP_VERSION=v1.27.1
 RUN case "$(uname -m)" in aarch64|arm64) arch=aarch64 ;; *) arch=x86 ;; esac \
     && curl -fsSL "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_manylinux_${arch}" \
         -o /usr/local/bin/opengrep \
     && chmod +x /usr/local/bin/opengrep \
-    && opengrep --version \
-    && mkdir -p /opt/opengrep-rules \
-    && for pack in security-audit owasp-top-ten; do \
-         curl -fsSL "https://semgrep.dev/c/p/${pack}" -o "/opt/opengrep-rules/${pack}.yaml" || exit 1; \
-       done
-
-# PHP rules the two packs lack, from opengrep-rules at a fixed commit: Symfony (non-literal
-# redirect, CSRF off, permissive CORS), Laravel, Doctrine DBAL and the PHP sinks the packs
-# leave out. Only rules not already in the packs, so a line is not reported twice; the
-# WordPress rules and the audits of harmless calls (unlink, ftp_*, base_convert) are left out.
-ARG OPENGREP_RULES_COMMIT=f1d2b562b414783763fd02a6ed2736eaed622efa
-RUN tmp=$(mktemp -d) \
-    && curl -fsSL "https://codeload.github.com/opengrep/opengrep-rules/tar.gz/${OPENGREP_RULES_COMMIT}" \
-        | tar -xz -C "$tmp" --strip-components=1 \
-    && for rule in \
-         symfony/security/audit/symfony-non-literal-redirect \
-         symfony/security/audit/symfony-csrf-protection-disabled \
-         symfony/security/audit/symfony-permissive-cors \
-         laravel/security/laravel-active-debug-code \
-         laravel/security/laravel-blade-form-missing-csrf \
-         laravel/security/laravel-cookie-http-only \
-         laravel/security/laravel-cookie-long-timeout \
-         laravel/security/laravel-cookie-null-domain \
-         laravel/security/laravel-cookie-same-site \
-         laravel/security/laravel-cookie-secure-set \
-         laravel/security/laravel-dangerous-model-construction \
-         doctrine/security/audit/doctrine-dbal-dangerous-query \
-         lang/security/file-inclusion \
-         lang/security/php-ssrf \
-         lang/security/unserialize-use \
-         lang/security/eval-use \
-         lang/security/exec-use \
-         lang/security/backticks-use \
-         lang/security/mb-ereg-replace-eval \
-         lang/security/php-permissive-cors \
-         lang/security/ldap-bind-without-password \
-         lang/security/weak-crypto \
-         lang/security/mcrypt-use \
-         lang/security/audit/openssl-decrypt-validate; do \
-         install -D -m 644 "$tmp/php/${rule}.yaml" "/opt/opengrep-rules/php/${rule}.yaml" || exit 1; \
-       done \
-    && rm -rf "$tmp"
+    && opengrep --version
 
 RUN pip install \
         "python-lsp-server==${PYLSP_VERSION}" \
@@ -148,7 +111,7 @@ RUN wolfee version
 WORKDIR /app
 COPY . /app
 RUN pip install -e . \
-    && appsec-triage doctor || true   # smoke: prints the toolchain matrix, never fails the build
+    && appsec-triage doctor
 
 VOLUME ["/out"]
 

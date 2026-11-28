@@ -14,5 +14,3 @@ samples/corpus-*.jsonl
 *.patch
 
 tests/
-appsec_triage/llm/mailbox.py
-configs/providers/mailbox.yaml

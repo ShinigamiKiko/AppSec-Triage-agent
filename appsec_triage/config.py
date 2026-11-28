@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 import yaml
 
+from .review_policy import DEFAULT_MANUAL_REVIEW_CWES, normalize_cwe
+
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -43,48 +45,48 @@ def _expand_env(value: Any) -> Any:
 
 @dataclass(slots=True)
 class ProviderConfig:
-    """Common transport/decoding knobs."""
+    """Transport and decoding settings for the single OpenAI-compatible endpoint."""
 
-    name: str
-    kind: Literal["ollama", "openai", "deepseek", "mailbox"]
+    model: str
+    base_url: str
+    name: str = "llm"
+    api_key: str | None = None
+    external: bool = True
 
     @property
     def leaves_the_perimeter(self) -> bool:
-        """Does a prompt sent to this provider reach a third party?"""
-        return self.kind not in ("ollama", "mailbox")
-    model: str
-    base_url: str
-    api_key: str | None = None
+        return self.external
 
-    temperature: float = 0.0
-    max_tokens: int = 1024
+    temperature: float | None = 0.0
+    max_tokens: int = 32768
+    output_token_field: str = "max_tokens"
     top_p: float | None = None
     stop: list[str] = field(default_factory=list)
 
-    json_mode: Literal["none", "json_object", "json_schema", "ollama_format"] = "json_object"
+    json_mode: Literal["none", "json_object", "json_schema"] = "json_object"
 
-    timeout_s: float = 120.0
+    timeout_s: float = 600.0
     connect_timeout_s: float = 10.0
-    max_retries: int = 2
+    max_retries: int = 3
     backoff_base_s: float = 1.0
-    backoff_max_s: float = 20.0
+    backoff_max_s: float = 30.0
     concurrency: int = 4
 
     pricing: dict[str, float] = field(default_factory=dict)
-    budget_usd: float = 5.0
+    budget_usd: float | None = None
     keep_raw_response: bool = False
     tool_calling: bool = True
-    think: str = ""
 
     options: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any], *, name: str) -> ProviderConfig:
+    def from_dict(cls, data: dict[str, Any]) -> ProviderConfig:
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-        unknown = set(data) - known - {"name"}
+        unknown = set(data) - known
         if unknown:
-            raise ConfigError(f"provider '{name}': unknown config keys: {sorted(unknown)}")
-        data = {**data, "name": name}
+            raise ConfigError(f"provider: unknown config keys: {sorted(unknown)}")
+        if not str(data.get("model") or "").strip() or not str(data.get("base_url") or "").strip():
+            raise ConfigError("provider: LLM_MODEL and LLM_BASE_URL must be set")
         return cls(**data)
 
 
@@ -102,9 +104,7 @@ class HeuristicsConfig:
 class PostValidationConfig:
     enabled: bool = True
     require_evidence_quotes: bool = True
-    quote_match_threshold: float = 0.85
-    confidence_floor: float = 0.7
-    confirmed_confidence_floor: float = 0.75
+    quote_match_threshold: float = 1.0
     escalate_severities: list[str] = field(default_factory=lambda: ["critical", "high"])
     closure_requires_named_defence_above: int = 0
 
@@ -196,12 +196,10 @@ class TriageQueueConfig:
     review_budget_pct: float = 30.0
     cluster: bool = True
     min_score: int = 50
-    auto_decide_target_pct: float = 70.0
 
 
 @dataclass(slots=True)
 class PipelineConfig:
-    provider: str = "ollama"
     prompt_pack: str = "default"
     max_workers: int = 4
     fail_fast: bool = False
@@ -224,14 +222,17 @@ class PipelineConfig:
     project_map: bool = True
     slow_finding_seconds: int = 900
     max_tool_calls: int = 20
+    finding_token_limit: int | None = None
+    # Older job configurations use the idor_* names.
+    idor_audit: bool = False
+    business_logic_audit: bool = False
+    business_logic_max_endpoints: int = 200
+    business_logic_max_hashes: int = 200
+    idor_max_endpoints: int = 200
+    idor_include_tests: bool = False
+    manual_review_cwes: list[str] = field(default_factory=lambda: list(DEFAULT_MANUAL_REVIEW_CWES))
     callsite_search_rounds: int = 3
     callsite_dataflow_requests: int = 4
-    skip_closure_audits: list[str] = field(default_factory=list)
-    # Автозакрытие окончательное: что закрыли скрипты, модели не отдаётся вовсе.
-    # Дешёвые закрытия (граф вызовов, только сборка, пакет не импортируется, импорт
-    # только в тестах) проверяются до первого вызова модели, а закрытая находка по
-    # зависимости не уходит на вердикт, даже если политике есть что уточнить.
-    closures_final: bool = False
     sbom_path: str = ""
     build_untrusted_input: bool = False
     parallel_llm: int = 2
@@ -243,41 +244,27 @@ class PipelineConfig:
     govulncheck_report: str | None = None
     scan_out_dir: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.finding_token_limit is not None and self.finding_token_limit <= 0:
+            raise ConfigError("finding_token_limit must be positive")
+        configured = {normalize_cwe(item) for item in (self.manual_review_cwes or ())}
+        configured.discard("")
+        self.manual_review_cwes = list(DEFAULT_MANUAL_REVIEW_CWES) + sorted(
+            configured.difference(DEFAULT_MANUAL_REVIEW_CWES))
 
-def load_provider_config(name: str, *, config_dir: Path | None = None) -> ProviderConfig:
-    """Load `configs/providers/<name>.yaml`."""
+
+def load_provider_config(*, config_dir: Path | None = None) -> ProviderConfig:
+    """Load the single provider profile."""
     base = config_dir or CONFIG_DIR
-    path = base / "providers" / f"{name}.yaml"
+    path = base / "providers" / "llm.yaml"
     if not path.is_file():
-        available = sorted(p.stem for p in (base / "providers").glob("*.yaml"))
-        raise ConfigError(f"no provider profile '{name}' at {path}. Available: {available}")
+        raise ConfigError(f"provider profile is missing: {path}")
     data = _expand_env(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
-    return ProviderConfig.from_dict(data, name=name)
+    return ProviderConfig.from_dict(data)
 
 
-def provider_kind(name: str, *, config_dir: Path | None = None) -> str:
-    """The profile's `kind` without resolving its environment (keys may not be set yet)."""
-    path = (config_dir or CONFIG_DIR) / "providers" / f"{name}.yaml"
-    if not path.is_file():
-        return ""
-    return str((yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("kind", ""))
-
-
-OLLAMA_PIPELINE = CONFIG_DIR / "pipeline-ollama.yaml"
-_OLLAMA_ONLY = ("callsite_search_rounds", "callsite_dataflow_requests", "skip_closure_audits",
-                "closures_final")
-
-
-def keep_ollama_only_settings(cfg: PipelineConfig, provider_kind: str) -> None:
-    """The lightened checks are Ollama's alone: any other provider gets the defaults back,
-    whatever the file said."""
-    from dataclasses import MISSING
-
-    if provider_kind == "ollama":
-        return
-    for f in PipelineConfig.__dataclass_fields__.values():  # type: ignore[attr-defined]
-        if f.name in _OLLAMA_ONLY:
-            setattr(cfg, f.name, f.default_factory() if f.default_factory is not MISSING else f.default)
+def list_providers(config_dir: Path | None = None) -> list[str]:
+    return ["llm"] if ((config_dir or CONFIG_DIR) / "providers" / "llm.yaml").is_file() else []
 
 
 def _read_pipeline(path: Path, seen: tuple[Path, ...] = ()) -> dict:
@@ -303,6 +290,11 @@ def _read_pipeline(path: Path, seen: tuple[Path, ...] = ()) -> dict:
 def load_pipeline_config(path: Path | None = None) -> PipelineConfig:
     path = path or (CONFIG_DIR / "pipeline.yaml")
     raw = _expand_env(_read_pipeline(path))
+    deployment_config = raw.get("deployment_config")
+    if deployment_config:
+        deployment_path = Path(str(deployment_config)).expanduser()
+        if not deployment_path.is_absolute():
+            raw["deployment_config"] = str((path.parent / deployment_path).resolve())
     scope = ScopeConfig(**raw.pop("scope", {}) or {})
     queue = TriageQueueConfig(**raw.pop("queue", {}) or {})
     verify = VerificationConfig(**raw.pop("verification", {}) or {})
@@ -323,11 +315,6 @@ def load_lsp_config(path: Path | None = None) -> LSPConfig:
     if unknown:
         raise ConfigError(f"{path}: unknown keys {sorted(unknown)}")
     return LSPConfig(**raw)
-
-
-def list_providers(config_dir: Path | None = None) -> list[str]:
-    base = (config_dir or CONFIG_DIR) / "providers"
-    return sorted(p.stem for p in base.glob("*.yaml")) if base.is_dir() else []
 
 
 def load_scanner_config(name: str, *, config_dir: Path | None = None) -> ScannerConfig:

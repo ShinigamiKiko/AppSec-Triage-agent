@@ -29,7 +29,7 @@ name (main, a handler, the function that starts the server), lsp_outline for wha
 declares, lsp_read_symbol to read a function or class, lsp_definition / lsp_references /
 lsp_callers to follow a name.
 read_file reads a known path and 1-based line; search_code is a literal search across
-the project's own code and configuration (tests, docker-compose and installed packages
+the project's own code and configuration (tests and installed packages
 left out). search_code with `package` searches one installed dependency instead: use it
 when the question is whether a library the project loads calls a function (does the
 parent package call the vulnerable one?). When the question is what the installed version
@@ -44,8 +44,9 @@ application.
 When the question is whether the project sets an option, makes a call or declares a
 route an advisory needs, search for the exact form it would take in code (`comma: true`,
 `res.redirect(`, `urlencoded(`, `server.host`). Every search and lookup is shown to the
-verdict with its answer — "no match in N files" included — so a search that comes back
-empty settles the question when the condition could only be met by writing that text.
+verdict with its answer — "no match in N files" included. A negative answer settles
+absence only when the fact explicitly says "search complete" for the relevant scope;
+INCOMPLETE, excluded runtime configuration and generated code leave the question open.
 Read each result before the next call and ask only for evidence not already supplied.
 Make no call if the question needs production or runtime facts, secrets, external
 services, or cannot be resolved from repository files. Do not ask for commands,

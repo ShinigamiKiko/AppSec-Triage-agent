@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,9 +16,10 @@ from .. import exploitable as exploitable_mod, govulncheck as govulncheck_mod, p
 from .. import presence as presence_mod, reach as reach_mod, receiver as receiver_mod
 from .. import request_readers
 from .. import lsp_tools as lsp_tools_mod, registries, unreached as unreached_mod
+from .. import platform as platform_mod
 from .. import verdict as verdict_mod, versions as versions_mod
+from ..resolve import listed_symbols
 from ...lsp import code_tools as lsp_code_tools
-from ..resolve import VulnerableSymbol
 from .helpers import (_CODEQL_LANGUAGE, _finding_call_site, _flaw_of, _needs_llm_advisory,
                       _render_finding_trace)
 from .models import ChainResult
@@ -49,8 +51,8 @@ class DependencyChain(ChainSupport):
     """Steps 1-4 for dependency findings."""
 
     def prepare(self, findings: Iterable[Finding], *, workers: int = 1,
-                progress: Callable[[int, int], None] | None = None) -> None:
-        """Ask the database once per package, before any finding is triaged."""
+                progress: Callable[[int, int], None] | None = None, finding_context=None) -> None:
+        """Batch CodeQL checks before triage, using published symbols for Go and npm."""
         findings = list(findings)
         if any(self._uses_psalm(f.dependency) for f in findings if getattr(f, "dependency", None)):
             psalm_api.prefetch(self._roots[0], self._psalm_binary)
@@ -72,12 +74,13 @@ class DependencyChain(ChainSupport):
         todo = [item for item in candidates if not self._imports_absent(item[2], item[3])]
 
         def resolve(item):
-            finding, dependency, _, _ = item
+            finding, dependency, language, _ = item
             try:
-                advisory = self._advisory_for(finding, dependency)
-                if self._closures_final and self._closes_without_model(finding, dependency, advisory):
-                    return None
-                return self._resolve_symbol(advisory, dependency.installed_version or "")
+                with finding_context(finding) if finding_context else nullcontext():
+                    advisory = self._advisory_for(finding, dependency)
+                    if language in {"go", "javascript"}:
+                        return listed_symbols(advisory)
+                    return self._resolve_symbol(advisory, dependency.installed_version or "")
             except Exception:  # noqa: BLE001 - подготовка не обязана удаться
                 log.debug("batch prepare skipped %s", getattr(finding, "finding_id", "?"), exc_info=True)
                 return None
@@ -148,74 +151,6 @@ class DependencyChain(ChainSupport):
             reachability.sites.extend(sites)
         return reachability
 
-    def _closed_without_model(self, dependency, advisory, reachability, shipping,
-                              version_known: bool, problems: list[str],
-                              codeql_calls: list[str] | None = None) -> ChainResult | None:
-        """`closures_final`: a closure the scripts establish, before any model step.
-
-        The same facts `decide()` closes on and in its order — the call graph, build-only,
-        then imports of a direct package — taken before the symbol, the investigation and
-        the audit instead of after them. None: nothing closes here, the chain goes on.
-        """
-        if not self._roots:
-            return None
-        placement = self._placement(dependency.package or "")
-        symbol = None
-        if reachability is not None:
-            if reachability.reachable:
-                return None
-            kind, route = "not_reached", "callgraph"
-            audit = unreached_mod.not_rechecked(kind)
-            decision = decide(None, None, None, reachability=reachability, graph_audit=audit)
-        elif shipping is not None and shipping.shipped == "build_only":
-            kind, route = "not_shipped", "package"
-            audit = unreached_mod.not_rechecked(kind)
-            decision = decide(None, None, None, dev_only=True, closure_audit=audit)
-        elif placement is not None and placement.direct and not self._framework_invoked(dependency):
-            paths = tuple(getattr(advisory, "import_paths", None) or ())
-            package_used, package_used_detail = (
-                presence_mod.import_path_used(self._roots[0], dependency.ecosystem or "", paths)
-                if paths else (None, ""))
-            if package_used is False:
-                kind, route = "unused", "package"
-                audit = unreached_mod.not_rechecked(kind)
-                symbol = VulnerableSymbol(advisory_id=advisory.advisory_id, package=advisory.package,
-                                          package_paths=paths)
-                decision = decide(symbol, None, None, package_used=False,
-                                  package_used_detail=package_used_detail, direct=True,
-                                  closure_audit=audit)
-            elif package_used is None:
-                used, used_detail, test_only = self._package_usage(
-                    dependency, dependency.package or "", record=codeql_calls)
-                if used is not False:
-                    return None
-                kind, route = ("test_only" if test_only else "unused"), "package"
-                audit = unreached_mod.not_rechecked(kind)
-                decision = decide(None, None, None, used=False, used_detail=used_detail,
-                                  test_only=test_only, direct=True, closure_audit=audit)
-            else:
-                return None
-        else:
-            return None
-        if not decision.closes:
-            return None
-        return ChainResult(
-            decision, symbol, problems=problems, placement=placement, reachability=reachability,
-            route=route, codeql_calls=list(codeql_calls or []), flaw=_flaw_of(advisory),
-            shipping=shipping, advisory=advisory, version_known=version_known,
-            audit=audit.render(), closure_kind=kind, audited=True)
-
-    def _closes_without_model(self, finding: Finding, dependency, advisory) -> bool:
-        """`closures_final`: would `run` close this finding before its first model step?"""
-        version = versions_mod.check(dependency.installed_version or "", advisory,
-                                     dependency.package or "", dependency.ecosystem or "")
-        if version.unaffected:
-            return True
-        reachability = self._reachability_for(finding, dependency, self._identifiers(finding))
-        return self._closed_without_model(
-            dependency, advisory, reachability, self._shipping_facts(dependency),
-            version.state != versions_mod.UNKNOWN, []) is not None
-
     def _tally(self, verdict: CVEVerdict) -> None:
         if verdict is CVEVerdict.NOT_APPLICABLE:
             self.stats["not_distributed"] += 1
@@ -231,6 +166,7 @@ class DependencyChain(ChainSupport):
         dependency = finding.dependency
         if dependency is None:
             return ChainResult(decide(None, None, None))
+        codeql_first = _CODEQL_LANGUAGE.get((dependency.ecosystem or "").strip().lower()) in {"go", "javascript"}
         problems: list[str] = []
         identifiers = self._identifiers(finding)
         reachability = self._reachability_for(finding, dependency, identifiers)
@@ -258,26 +194,37 @@ class DependencyChain(ChainSupport):
             problems.append(f"сверка версии не выполнена: {version_check.detail}")
         else:
             problems.append(f"сверка версии: {version_check.detail}")
-        shipping = self._shipping_facts(dependency)
-        build_only = bool(shipping is not None and shipping.shipped == "build_only")
-        not_loaded = bool(shipping is not None and shipping.shipped in ("build_only", "image_only"))
+        platform_fact = (platform_mod.go_platform_mismatch(advisory, self._deployment)
+                         or platform_mod.node_platform_mismatch(advisory, self._deployment))
+        if platform_fact:
+            decision = verdict_mod.CVEDecision(
+                CVEVerdict.NOT_APPLICABLE,
+                "не относится к целевой платформе",
+                [platform_fact, "закрыто по проверяемому ограничению платформы из advisory и deployment-контракта"],
+                [platform_fact],
+            )
+            return ChainResult(decision, problems=problems, route="platform",
+                               closure_kind="platform_mismatch", audited=True,
+                               audit=platform_fact, flaw=_flaw_of(advisory), advisory=advisory,
+                               version_known=version_known)
 
-        if self._closures_final:
-            early_calls: list[str] = []
-            closed = self._closed_without_model(dependency, advisory, reachability, shipping,
-                                                version_known, problems, early_calls)
-            if closed is not None:
-                self._tally(closed.decision.verdict)
-                log.info("%s closed before any model step (%s): closures_final",
-                         advisory.advisory_id, closed.closure_kind)
-                return closed
+        if dependency.distribution_status:
+            distro = dependency.distribution or "дистрибутив"
+            problems.append(f"метаданные дистрибутива {distro}: {dependency.distribution_status}")
+            advisory.details = (advisory.details.rstrip() + "\n\n"
+                                f"Scanner distribution metadata ({distro}): {dependency.distribution_status}").strip()
 
-        exclusion = components_mod.classify(advisory, self._deployment, self._client, self._roots)
+        exclusion = components_mod.classify(advisory, self._deployment, self._client, self._roots,
+                                             dependency.package or "")
         if exclusion is not None:
             self.stats["out_of_scope"] += 1
             return ChainResult(exclusion.decision(), problems=problems, route="excluded",
                                flaw=_flaw_of(advisory), advisory=advisory,
                                audit=exclusion.render(), owner=exclusion.component.owner)
+
+        shipping = self._shipping_facts(dependency)
+        build_only = bool(shipping is not None and shipping.shipped == "build_only")
+        not_loaded = bool(shipping is not None and shipping.shipped in ("build_only", "image_only"))
 
         context_parts = []
         if trace_context := _render_finding_trace(finding):
@@ -328,12 +275,9 @@ class DependencyChain(ChainSupport):
 
         graph_audit = None
         if reachability is not None and not reachability.reachable and self._roots:
-            if "not_reached" in self._skip_audits:
-                graph_audit = unreached_mod.not_rechecked("not_reached")
-            else:
-                graph_audit = unreached_mod.audit(
-                    reachability, self._roots[0], advisory, symbol, self._client,
-                    parallel=self._parallel_llm)
+            graph_audit = unreached_mod.audit(
+                reachability, self._roots[0], advisory, symbol, self._client,
+                parallel=self._parallel_llm)
             if graph_audit.detail and not graph_audit.reopens:
                 problems.append(graph_audit.detail)
 
@@ -394,6 +338,10 @@ class DependencyChain(ChainSupport):
                         matched_symbol, receiver_class = label, short_class
                         return
 
+        if codeql_first:
+            search(targets, lead=False)
+        path_proven = (codeql_first and api_answer is not None and matched_symbol.rsplit("::", 1)[-1] == symbol.function
+                       and isinstance(api_answer.dataflow(matched_symbol), codeql_reach.Reached))
         model_reached = None
         lsp_audit = None
         lsp_tools = (lsp_tools_mod.LSPTools(self._lsp, self._roots[0], dependency.ecosystem or "",
@@ -406,26 +354,29 @@ class DependencyChain(ChainSupport):
         code_ok = code_tools is not None and bool(code_tools.languages())
         if (self._client is not None and symbol.function and (engine_ok or lsp_ok or code_ok)
                 and not (bridge is not None and bridge.closes) and not symbol.not_distributed
-                and not not_loaded):
+                and not not_loaded
+                and not path_proven):
             engine = self._engine_name(dependency)
             asker = f"модель (запрос к {engine})"
-            investigation_key = (dependency.package or "", dependency.installed_version or "",
+            investigation_key = (advisory.advisory_id or finding.rule_id or finding.finding_id,
+                                 dependency.package or "", dependency.installed_version or "",
                                  api_package, symbol.function, symbol.klass or "")
-            investigation, reused = self._once(self._investigations, investigation_key, lambda: codeql_agent.investigate(
-                self._client, advisory, symbol, api_package, engine=engine,
-                api_hint=self._api_hint(dependency, api_package),
-                ask_package=lambda: self._package_usage(
-                    dependency, api_package, record=codeql_calls),
-                ask_functions=lambda pairs: self._codeql_api_for(
-                    dependency, api_package, pairs, record=codeql_calls, asked_by=asker),
-                ask_sites=lambda sites: self._dataflow_for(
-                    None, dependency, sites, record=codeql_calls, asked_by=asker),
-                lsp_tools=lsp_tools if lsp_ok else None, engine_available=engine_ok,
-                code_tools=code_tools, parallel=self._parallel_llm,
-                max_calls=self._max_tool_calls, placement=placement))
+            investigation, reused = self._once(
+                self._investigations, investigation_key, lambda: codeql_agent.investigate(
+                    self._client, advisory, symbol, api_package, engine=engine,
+                    api_hint=self._api_hint(dependency, api_package),
+                    ask_package=lambda: self._package_usage(
+                        dependency, api_package, record=codeql_calls),
+                    ask_functions=lambda pairs: self._codeql_api_for(
+                        dependency, api_package, pairs, record=codeql_calls, asked_by=asker),
+                    ask_sites=lambda sites: self._dataflow_for(
+                        None, dependency, sites, record=codeql_calls, asked_by=asker),
+                    lsp_tools=lsp_tools if lsp_ok else None, engine_available=engine_ok,
+                    code_tools=code_tools, parallel=self._parallel_llm,
+                    max_calls=self._max_tool_calls, placement=placement))
             if reused:
                 codeql_calls.append(f"модель → исследование {symbol} для {dependency.package} взято из "
-                                    "другой находки этого пакета (тот же символ, та же версия)")
+                                    "другой находки с тем же advisory, пакетом, символом и версией")
             codeql_calls.extend(f"модель → {line}" for line in investigation.lsp_log)
             if investigation.lsp_called:
                 problems.append("LSP нашёл вызовы уязвимой функции из кода проекта: "
@@ -597,9 +548,7 @@ class DependencyChain(ChainSupport):
                     f"все найденные вызовы {symbol} лежат в тестовом коде")
             else:
                 closure_kind, claim = "", ""
-            if closure_kind in self._skip_audits:
-                closure_audit = unreached_mod.not_rechecked(closure_kind)
-            elif closure_kind:
+            if closure_kind:
                 closure_audit = unreached_mod.audit_closure(
                     closure_kind, claim, self._roots[0], advisory, symbol, self._client,
                     parallel=self._parallel_llm)

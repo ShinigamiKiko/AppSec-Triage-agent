@@ -1,49 +1,38 @@
-# Project Context
+# Repository-derived Context
 
-This context is attached to every model request, together with the part for each
-ecosystem listed in `APPSEC_ECOSYSTEMS` (`npm.md`, `go.md`, ... in this directory).
-It is not a replacement for the system prompt. Use it to avoid spending analysis
-on technologies and deployment modes that are outside this project, but always
-prefer concrete evidence from the finding and repository over assumptions here.
+This context is attached to model requests together with the ecosystems selected
+for this job. It contains generic analysis rules, not claims about an unseen
+repository. Concrete evidence from the current checkout always decides which
+frameworks, services, and deployment modes are present.
 
-## Platform
+## Product Boundary
 
-- Linux (Alpine) containers; deployment may run on Kubernetes.
-- docker-compose files describe a developer's machine, not the production
-  deployment. A finding in one is a false positive, and nothing read from one
-  (`--host`, debug ports, local databases) says anything about production.
+The operator has explicitly excluded vulnerabilities whose only affected path is
+LDAP, kernel/host-platform internals, SSH, or incoming server-side TLS from the
+product application's scope. Record these as platform-policy exclusions. Do not
+extend that list to outbound HTTPS, another protocol, or a component merely
+mentioned in an advisory's impact description.
 
-## Not Applicable Unless Repository Evidence Says Otherwise
-
-- SSH server or SSH client functionality.
-- Kubernetes API client functionality. Kubernetes is a deployment platform,
-  not an application dependency.
-- MongoDB, Elasticsearch, Kafka, gRPC, and GraphQL.
-- Windows-only runtime behavior.
-- Docker SDK or Docker Engine API calls from the application.
-- TLS termination handled by the application itself when TLS is terminated at
-  the ingress.
-- Advanced x509 policy-mapping, ECH, or PSK-specific behavior without a direct
-  call/configuration in the repository.
+`docker-compose` and Compose files can describe either a developer machine or a
+real deployment. Classify them from the current job's deployment contract and
+build evidence, never from the filename alone.
 
 ## Test And Non-Production Paths
 
-Code under the paths below is test code, not production code. Findings there are
-test-scope findings: treat them as false positives unless the evidence explicitly
-shows that the test code is shipped or invoked by production code. A dependency
-imported only from these paths is not used by the shipped application.
+The conventions below identify likely test code. They lower reachability
+confidence but do not override a production import, a shipped artifact, or a
+real credential. A dependency imported only from these paths is test-only only
+when the production build and loading checks agree.
 
-This list is also read by the agent's own code — the dependency search, the
-CodeQL import gate, the condition search and the SAST heuristics use exactly
-these patterns, from this file and every ecosystem file next to it, whatever
-`APPSEC_ECOSYSTEMS` says. Edit them here, and only here. A pattern ending in `/`
-is a directory name matched against any segment of a path; any other pattern is
-a file-name glob. The language-specific patterns live in the ecosystem files.
+This list is also read by the agent's own code — dependency search, CodeQL
+import gate, condition search and SAST heuristics use these patterns. Edit them
+here, and only here. A pattern ending in `/` is a directory name matched against
+any segment of a path; any other pattern is a file-name glob. Language-specific
+patterns live in the ecosystem files.
 
 Only conventions the whole language or its standard test runner uses belong
-here. Every pattern added makes more code count as test code, which makes a
-closure easier to reach — a name one project happens to use is not a reason to
-widen the list for everybody.
+here. Every pattern added makes more code count as test code and must not be
+based on a directory name used by one project.
 
 Directories, any ecosystem:
 
@@ -64,64 +53,32 @@ File names, any ecosystem:
 
 ## Triage Rules
 
-- A dependency being present is not enough: check version, actual use, call
-  reachability, and the advisory precondition.
-- A govulncheck or Wolfee closure is strong evidence, but an LLM audit must
-  still consider reflection, callbacks, interface dispatch, generated code,
-  plugins, and build constraints.
-- A reachable call is not automatically exploitable. Check whether attacker
-  controlled input reaches the vulnerable operation and whether deployment
-  conditions required by the advisory are present.
-- OSV, EPSS, and CISA KEV data are supporting evidence. A network timeout is
-  missing evidence, not evidence that the vulnerability is absent.
-- An opt-in feature — a sandbox, a security policy, an adapter, an
-  authenticator, a decorator, a client wrapper, a route option — is on only when
-  the project's own code or configuration turns it on. Installed packages do not
-  switch on another package's features behind the project's back. When a search
-  of the project's code and configuration finds no name that would turn the
-  feature on, the feature is off: that is a checked absence and a valid reason to
-  close, not missing context. Never keep a finding open, or list as missing
-  information, that the feature "might be enabled somewhere the search did not
-  cover".
-- Values the deployment sets — environment variables, `.env` files, service
-  configuration, secrets, endpoints of the organisation's own services — belong to
-  the operator, not to an attacker. A flaw that needs attacker control of such a
-  value is not exploitable through it, unless repository evidence shows the value
-  is built from request data.
-- A flaw that fires only when a third-party infrastructure component misbehaves —
-  a malicious or compromised message broker, database server, cache, object store,
-  mail server, registry or other service the application connects to — is a false
-  positive: those components belong to the operator, like the values the
-  deployment sets. The exception is a component whose address comes from request
-  data, where the application connects wherever the user says: then the attacker
-  is the server.
-- Before you confirm a flaw that fires in a client — an HTTP, HTTP/2 or TLS
-  client, a certificate check, a parser of responses — name who sends the bytes
-  it fires on. When that is a service the application calls at an address from
-  its own configuration — another company's API, the organisation's own service,
-  a broker, a database, an object store — the answer is `false_positive`: the
-  service belongs to the operator, and so does everything it sends back —
-  response bodies, headers, redirects, TLS certificates. A call path from the
-  application's code to that client proves the client runs, not that an
-  attacker feeds it. The exception is again an address taken from request data.
-- `unknown` is not an answer when what is left is decided by the rules above. If
-  the facts you have gathered show that the remaining condition needs an attacker
-  to control a value the operator sets (configuration, environment), needs a
-  third-party infrastructure component or external service to misbehave, or is
-  checked absent in the code, answer `false_positive` and name that fact. A value
-  the operator sets closes nothing when the flaw needs only that the value be on:
-  an operator who switched the vulnerable mode on made that part of the condition
-  hold, and the rest of the condition still has to be checked. Writing
-  "exploitation cannot be confirmed" while stating the very fact that closes it
-  leaves a person to repeat your work.
-- A condition with several parts ("a route declares an alternation requirement
-  and an untrusted value reaches the URL generator") fails as soon as one
-  required part is checked absent. Do not keep a finding open to establish the
-  other parts: with no such route, what reaches the URL generator no longer
-  matters.
-- A framework calls the code it registers: an event listener or subscriber, a
-  handler or service named in configuration, a console command, a template
-  filter or function. A package that only names such a class, and never calls
-  the method, still reaches it — "the parent never calls it" is not "not
-  called". Decide by whether the registration is active in production, not by
-  whether a call site exists.
+- Dependency presence alone is insufficient: check affected version, actual use,
+  call reachability, and every advisory precondition.
+- A govulncheck or Wolfee closure is strong evidence, but its blind spots include
+  reflection, callbacks, interface dispatch, generated code, plugins, and build
+  constraints. An unsuccessful audit leaves a proposed closure for a person.
+- A reachable call is not automatically exploitable. Check attacker-controlled
+  input and the required deployment conditions.
+- OSV, EPSS, and CISA KEV are supporting evidence. A timeout is missing evidence,
+  never evidence that a vulnerability is absent.
+- A negative search establishes absence only when its result explicitly says the
+  search was complete for the relevant repository scope. File limits, excluded
+  runtime configuration, generated code, and unreadable files make it incomplete.
+- An opt-in feature is on when current repository code or effective operator
+  configuration enables it. Do not infer either enabled or disabled from a
+  package merely being installed or from a partial search miss.
+- Environment variables and service configuration are not inherently attacker
+  controlled or inherently trusted. Identify who can set them in this job's
+  threat model, including MR/CI input, request-derived configuration, and
+  deployment operators.
+- Responses from another service can carry attacker-controlled data even when
+  the service address is configured by an operator. Check redirects, stored
+  content, user-controlled records, compromised upstreams, and request-selected
+  addresses before treating a client-side flaw as unreachable.
+- When a condition has several required parts, one completely checked absent
+  part is enough to reject exploitability. If that part is unknown, the whole
+  condition remains unproven rather than absent.
+- Frameworks call registered event listeners, subscribers, handlers, console
+  commands, template filters and services without a direct project call site.
+  Decide from active production registration, not from call-graph absence.

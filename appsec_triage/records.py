@@ -26,8 +26,12 @@ from .models import (
 
 def dependency_closed(finding: Finding, result, sca, *, provider: str) -> TriageRecord:
     """Closed by the dependency chain on a checked fact, without a verdict call."""
+    outcome = result.decision.verdict.value
+    verified_final = outcome in {"version_unaffected", "not_applicable", "infrastructure"} or bool(
+        getattr(result, "audited", False)
+    )
     closure = calibration_mod.calibrate_closure(
-        result.decision.verdict.value,
+        outcome,
         bool(getattr(result, "audited", False)),
         getattr(result, "audit", ""),
     )
@@ -44,13 +48,15 @@ def dependency_closed(finding: Finding, result, sca, *, provider: str) -> Triage
             verdict=VerdictLabel.false_positive,
             evidence_class=EvidenceClass.identifier_only,
             confidence=closure.score,
+            evidence_confidence=closure.score,
+            decision_confidence=closure.score,
             confidence_band=closure.band,
             confidence_rationale=(
                 f"{'; '.join(closure.reasons)} — {result.decision.headline}."
             ),
             cwe=finding.cwe,
             reason=" ".join([result.decision.headline, *result.decision.reasons[:2]]),
-            requires_human_review=closure.band == "low",
+            requires_human_review=not verified_final,
         ),
         decided_by="heuristics",
         provider=provider,
@@ -84,6 +90,8 @@ def dependency_decided(finding: Finding, result, sca, decision, *, provider: str
                             EvidenceClass.insufficient_context if label is VerdictLabel.unknown else
                             EvidenceClass.identifier_only),
             confidence=0.9 if label is not VerdictLabel.unknown else 0.5,
+            evidence_confidence=0.9 if label is not VerdictLabel.unknown else 0.5,
+            decision_confidence=0.9 if label is not VerdictLabel.unknown else 0.5,
             confidence_band="high" if label is not VerdictLabel.unknown else "low",
             confidence_rationale=(
                 "Decided by the dependency policy on checked facts — installed version against the "
@@ -102,7 +110,7 @@ def dependency_decided(finding: Finding, result, sca, decision, *, provider: str
     )
 
 
-def platform_handled(finding: Finding, entry, *, provider: str) -> TriageRecord:
+def platform_handled(finding: Finding, entry, *, provider: str, confidence: float = 0.85) -> TriageRecord:
     """Closed because the deployment owns the check, with the fact named."""
     return TriageRecord(
         finding_id=finding.finding_id,
@@ -110,13 +118,13 @@ def platform_handled(finding: Finding, entry, *, provider: str) -> TriageRecord:
         file_path=finding.code_context.file_path,
         severity=finding.severity,
         rule_id=finding.rule_id,
-        kind="misconfiguration",
+        kind=finding.kind if entry.sast else "misconfiguration",
         start_line=finding.code_context.start_line,
         fingerprint=reuse_mod.fingerprint(finding),
         verdict=Verdict(
             verdict=VerdictLabel.false_positive,
             evidence_class=EvidenceClass.identifier_only,
-            confidence=0.85,
+            confidence=confidence,
             confidence_band="high",
             confidence_rationale=(
                 f"Closed on a declared deployment fact (`{entry.requires}`), not on inference. "
@@ -151,7 +159,7 @@ def misconfiguration(finding: Finding, *, provider: str) -> TriageRecord:
         ),
         evidence=[EvidenceQuote(quote=line[0][:200], why="the flagged directive")] if line else [],
         reason=(finding.description or finding.title or "Configuration check failed.").strip()[:1500],
-        requires_human_review=False,
+        requires_human_review=finding.severity.value in {"critical", "high"},
     )
     return TriageRecord(
         finding_id=finding.finding_id,

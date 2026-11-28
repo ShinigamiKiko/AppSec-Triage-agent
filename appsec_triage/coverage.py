@@ -23,7 +23,7 @@ class Coverage:
 
     @property
     def complete(self) -> bool:
-        return self.manifest_found and not self.failed
+        return self.manifest_found and bool(self.ran) and not self.failed
 
     def gaps(self) -> list[str]:
         """One sentence per failed scanner, in terms of lost coverage."""

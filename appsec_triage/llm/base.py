@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -39,6 +41,50 @@ class LLMTruncated(LLMError):
 log = logging.getLogger(__name__)
 
 _BUDGET = threading.local()
+_QUOTA_EXHAUSTED = re.compile(r"usage limit|insufficient_quota|quota exceeded|exceeded your current quota", re.I)
+_FINDING: ContextVar[FindingBudget | None] = ContextVar("appsec_finding_budget", default=None)
+
+
+@dataclass
+class FindingBudget:
+    limit: int
+    charged: int = 0
+    estimated: int = 0
+    calls: int = 0
+    refused: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @contextmanager
+    def active(self):
+        token = _FINDING.set(self)
+        try:
+            yield
+        finally:
+            _FINDING.reset(token)
+
+    def reserve(self, payload: dict, output_limit: int) -> int:
+        # UTF-8 bytes bound the visible text for byte-level tokenizers. Allow
+        # extra tokens for chat framing; the provider supplies actual usage later.
+        size = len(json.dumps(payload, ensure_ascii=False).encode()) + 1024
+        reservation = size + output_limit
+        with self.lock:
+            if self.charged + reservation > self.limit:
+                self.refused = True
+                raise LLMError(f"finding token limit {self.limit} reached: "
+                               f"{self.limit - self.charged} left, {reservation} needed for the next request")
+            self.charged += reservation
+            self.estimated += reservation
+            self.calls += 1
+        return reservation
+
+    def settle(self, reservation: int, body: dict) -> None:
+        usage = body.get("usage") or {}
+        prompt = body.get("prompt_eval_count", usage.get("prompt_tokens"))
+        completion = body.get("eval_count", usage.get("completion_tokens"))
+        if all(isinstance(n, int) and n >= 0 for n in (prompt, completion)) and prompt + completion > 0:
+            with self.lock:
+                self.charged += prompt + completion - reservation
+                self.estimated -= reservation
 
 
 @contextmanager
@@ -104,8 +150,22 @@ def loads_relaxed(text: str) -> Any:
 
 
 def to_strict_json(text: str) -> str:
-    """The same reply, re-encoded so every consumer can parse it strictly."""
-    return json.dumps(loads_relaxed(text), ensure_ascii=False)
+    """Accept a single JSON value, optionally wrapped in one Markdown code block."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("пустой ответ" if text is None or isinstance(text, str) else "нет текстового ответа")
+    stripped = text.strip()
+    opening, _, remainder = stripped.partition("\n")
+    if opening.strip().lower() in ("```json", "```"):
+        body, newline, closing = remainder.rpartition("\n")
+        if newline and closing.strip() == "```":
+            stripped = body
+    try:
+        value = loads_relaxed(stripped)
+    except ValueError as exc:
+        shape = "кодовый блок" if "```" in text else "текст"
+        position = f", строка {exc.lineno}, столбец {exc.colno}" if isinstance(exc, json.JSONDecodeError) else ""
+        raise ValueError(f"форма ответа — {shape}{position}") from exc
+    return json.dumps(value, ensure_ascii=False)
 
 
 def tool_arguments(raw: Any) -> dict[str, Any]:
@@ -148,6 +208,7 @@ class BaseHTTPClient(ABC):
         self.completion_tokens_total = 0
         self.spend_usd = 0.0
         self._native_tools_rejected = False
+        self._request_slots = threading.BoundedSemaphore(max(1, cfg.concurrency))
         self.fatal_error: LLMAuthError | None = None
         self._client = httpx.Client(
             base_url=cfg.base_url,
@@ -172,8 +233,34 @@ class BaseHTTPClient(ABC):
         if self.fatal_error is not None:
             raise self.fatal_error
 
+    def _post(self, path: str, payload: dict) -> httpx.Response:
+        budget = _FINDING.get()
+        if budget is None:
+            with self._request_slots:
+                return self._client.post(path, json=payload)
+        max_output = payload.get(self.cfg.output_token_field, self._max_tokens())
+        if not isinstance(max_output, int) or isinstance(max_output, bool) or max_output < 1:
+            raise LLMError("a positive output limit is required for a per-finding token budget")
+        reserved = budget.reserve(payload, max_output)
+        with self._request_slots:
+            response = self._client.post(path, json=payload)
+        # A timeout, malformed reply or missing usage keeps the reservation.
+        if response.is_success:
+            try:
+                body = response.json()
+            except ValueError:
+                return response
+            if isinstance(body, dict):
+                budget.settle(reserved, body)
+        return response
+
     def _auth_failure(self, resp: httpx.Response) -> None:
-        """Remember and raise a credentials refusal: nothing after it can succeed."""
+        """Remember and raise a credentials or quota refusal: nothing after it can succeed."""
+        if resp.status_code == 429 and _QUOTA_EXHAUSTED.search(resp.text or ""):
+            # A monthly or plan limit does not clear in seconds; retrying every finding only delays the report.
+            self.fatal_error = LLMAuthError(
+                f"{self.name}: HTTP 429 — исчерпан лимит использования у провайдера: {resp.text[:300]}")
+            raise self.fatal_error
         if resp.status_code in (401, 403):
             self.fatal_error = LLMAuthError(
                 f"{self.name}: HTTP {resp.status_code} — ключ API не принят провайдером: {resp.text[:300]}")
@@ -185,7 +272,7 @@ class BaseHTTPClient(ABC):
         self.complete('Reply with the json object {"ok": true} and nothing else.', "ping — answer in json")
 
     def _max_tokens(self) -> int:
-        """The profile's limit, or more when the step asked for more (`output_budget`)."""
+        """The profile's limit, expanded when a step requests a larger output budget."""
         return max(self.cfg.max_tokens, getattr(_BUDGET, "tokens", None) or 0)
 
     def complete(self, system: str, user: str, *, json_schema: dict[str, Any] | None = None) -> LLMResponse:
@@ -218,17 +305,18 @@ class BaseHTTPClient(ABC):
                         "quoted value as \\n, never as a real newline.",
                         json_schema,
                     )
-                resp = self._client.post(path, json=payload)
+                resp = self._post(path, payload)
+                self._auth_failure(resp)
                 if resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500:
                     raise LLMRetryableError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
-                self._auth_failure(resp)
                 if resp.status_code >= 400:
                     raise LLMError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:500]}")
                 text, ptok, ctok = self._parse(resp.json())
-                if json_schema is not None and text:
+                if json_schema is not None:
                     try:
                         text = to_strict_json(text)
                     except ValueError as exc:
+                        log.info("%s: попытка %d, JSON для схемы не распознан (%s)", self.name, attempt, exc)
                         raise _UnparsableReply(
                             f"{self.name}: ответ не разбирается как JSON: {exc}") from exc
                 self._record_spend(ptok, ctok)
@@ -287,10 +375,10 @@ class BaseHTTPClient(ABC):
         last_exc: Exception | None = None
         for attempt in range(1, self.cfg.max_retries + 2):
             try:
-                resp = self._client.post(path, json=payload)
+                resp = self._post(path, payload)
+                self._auth_failure(resp)
                 if resp.status_code in (408, 409, 425, 429) or resp.status_code >= 500:
                     raise LLMRetryableError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:300]}")
-                self._auth_failure(resp)
                 if resp.status_code >= 400:
                     error_text = resp.text[:500]
                     if resp.status_code == 400 and ("tool" in error_text.lower() or "function" in error_text.lower()):

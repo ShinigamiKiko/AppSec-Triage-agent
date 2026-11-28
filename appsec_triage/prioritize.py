@@ -59,8 +59,24 @@ class QueueItem:
         }
 
 
+def _framework_sink(record: TriageRecord) -> str:
+    name = (record.verdict.vulnerable_symbol.name if record.verdict.vulnerable_symbol else "").lower()
+    for marker, canonical in (
+        ("adminurlgenerator", "easyadmin-url-generator"),
+        ("ea_url", "easyadmin-url-generator"),
+        ("redirecttoroute", "named-route"),
+        ("uricomponentsbuilder", "uri-builder"),
+        ("reverse(", "named-route"),
+        ("route(", "named-route"),
+        ("redirect", "redirect"),
+    ):
+        if marker in name:
+            return canonical
+    return ""
+
+
 def cluster_key(record: TriageRecord, finding: Finding | None = None) -> tuple:
-    """Same rule + same code shape = one decision."""
+    """Same rule + framework sink + code shape = one decision."""
     if finding is not None and finding.dependency is not None:
         return ("dependency", finding.dependency.package, record.verdict.verdict.value)
 
@@ -69,7 +85,7 @@ def cluster_key(record: TriageRecord, finding: Finding | None = None) -> tuple:
     for pattern, repl in _NORMALIZE:
         shape = pattern.sub(repl, shape)
     rule_id = record.rule_id or (finding.rule_id if finding else None)
-    return (rule_id, record.cwe, record.verdict.verdict.value, shape[:120])
+    return (rule_id, record.cwe, record.verdict.verdict.value, _framework_sink(record), shape[:120])
 
 
 def score(record: TriageRecord, finding: Finding | None = None) -> tuple[int, list[str]]:

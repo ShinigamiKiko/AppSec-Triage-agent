@@ -58,6 +58,7 @@ def _excluded_record(finding: Finding, rule: str, why: str,
         cwe=finding.cwe,
         file_path=finding.code_context.file_path,
         rule_id=finding.rule_id,
+        kind="business_logic" if finding.kind == "business_logic" else "weakness",
         fingerprint=_fingerprint(finding),
         verdict=Verdict(
             verdict=VerdictLabel.false_positive,

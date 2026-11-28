@@ -7,23 +7,28 @@ import json
 import os
 import sys
 import time
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from .. import coverage as coverage_report
 from .. import ingest
+from .. import review_policy
 from .. import reuse as reuse_mod
-from ..config import (OLLAMA_PIPELINE, keep_ollama_only_settings, load_lsp_config, load_pipeline_config,
-                      load_provider_config, provider_kind)
+from .. import scope as scope_filter
+from ..config import load_lsp_config, load_pipeline_config, load_provider_config
 from ..context.source import SourceResolver
 from ..llm.base import LLMAuthError, LLMError
 from ..llm.factory import build_client
 from ..lsp.service import LSPService, present_languages as lsp_present_languages
 from ..lsp.service import required_languages as lsp_required_languages
-from ..pipeline import TriagePipeline
+from ..models import TriageRecord
+from ..pipeline import TriagePipeline, TriageRun, _error_record
 from ..report import audit, html
 
 _PROGRESS_STATE: dict[str, float] = {}
 _PROVEN_OUTCOMES = {"actual", "present"}
+_BUSINESS_CWES = {"CWE-639", "CWE-862", "CWE-863", "CWE-328", "CWE-916"}
 
 
 def progress(done: int, total: int) -> None:
@@ -105,13 +110,73 @@ def attach_file_log(out: Path) -> Path:
     return path
 
 
-def gate_count(fail_on: str, counts: dict[str, int]) -> int | None:
+def gate_count(fail_on: str, counts: dict[str, int], pending_fp: int = 0) -> int | None:
     if fail_on == "none":
         return None
-    return {"confirmed": counts["confirmed"], "review": counts["confirmed"] + counts["unknown"]}[fail_on]
+    return {"confirmed": counts["confirmed"], "review": counts["confirmed"] + counts["unknown"] + pending_fp}[fail_on]
+
+
+def quality_problems(run: TriageRun, business: TriageRun | None = None, *, require_manifest: bool = False,
+                     dependency_chain_required: bool = False, tool_calling_failed: bool = False) -> list[str]:
+    """Failures that make a report incomplete independently of its security verdicts."""
+    problems: list[str] = []
+    errors = sum(bool(record.error) for record in run.records)
+    if errors:
+        problems.append(f"model/triage errors: {errors}")
+    if tool_calling_failed:
+        problems.append("the configured endpoint rejected function/tool calling required for full repository evidence")
+    if business is not None and (business_errors := sum(bool(record.error) for record in business.records)):
+        problems.append(f"business-logic errors: {business_errors}")
+    coverage = run.coverage
+    if coverage is None:
+        if require_manifest:
+            problems.append("scanner coverage manifest is unavailable")
+    else:
+        if require_manifest and not coverage.manifest_found:
+            problems.append("scanner coverage manifest is unavailable")
+        if require_manifest and not coverage.ran:
+            problems.append("no scanner completed")
+        problems.extend(coverage.gaps())
+    if dependency_chain_required:
+        dependencies = [record for record in run.records if record.kind == "dependency"]
+        if dependencies and not any(record.sca is not None for record in dependencies):
+            problems.append("the dependency verification chain did not produce evidence for any dependency")
+        tool_failures = sum(
+            any(any(marker in issue.lower() for marker in (
+                "не выполнен", "недоступ", "не отработал", "не проверен", "не удалось", "упал", "код 255",
+            )) for issue in ((record.sca.problems if record.sca else []) or []))
+            for record in dependencies
+        )
+        if tool_failures:
+            problems.append(f"dependency analysis tools reported incomplete evidence for {tool_failures} finding(s)")
+    if any(key.startswith("ecosystem:") for key in run.scope_excluded):
+        problems.append("one or more detected dependency ecosystems were outside triage scope")
+    if lsp_gated := sum(
+        any(override.startswith("lsp_required_no_answer") for override in record.overrides)
+        for record in run.records
+    ):
+        problems.append(f"mandatory language-server evidence missing for {lsp_gated} finding(s)")
+    return problems
+
+
+def _write_reports(out: Path, run: TriageRun, business: TriageRun | None, warnings: Sequence[str],
+                   password_hashers: list[dict]) -> Path:
+    title = f"AppSec-триаж — {run.provider}"
+    report = html.write(run, out / f"report-{run.provider}.html", title=title,
+                        business_logic=business, business_warnings=warnings, password_hashers=password_hashers)
+    html.write(run, out / f"report-{run.provider}-ru.html", title=title, russian=True,
+               business_logic=business, business_warnings=warnings, password_hashers=password_hashers)
+    return report
 
 
 def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_roots: list[Path]) -> int:
+    manifest_root = None
+    if original := getattr(args, "dependency_manifest_root", None):
+        manifest_root = Path(original).expanduser().resolve()
+        if not source_roots or not manifest_root.is_dir():
+            print("error: --dependency-manifest-root requires a source root and an existing checkout",
+                  file=sys.stderr)
+            return 2
     if source_roots:
         from ..context.detection import DetectionError, get_source_suffixes
         try:
@@ -123,11 +188,22 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
     os.environ.setdefault("APPSEC_CACHE_DIR", str(Path(out) / ".appsec-cache"))
 
     config_path = args.config
-    requested = getattr(args, "provider", None)
-    if config_path is None and requested and provider_kind(requested) == "ollama":
-        config_path = OLLAMA_PIPELINE
     cfg = load_pipeline_config(config_path)
-    if getattr(args, "provider", None): cfg.provider = args.provider
+    if not cfg.scope.only_ecosystems:
+        cfg.scope.only_ecosystems = sorted(
+            part.strip().lower() for part in os.environ.get("APPSEC_ECOSYSTEMS", "").split(",") if part.strip()
+        )
+    business_logic_cli = getattr(args, "business_logic_audit", None)
+    legacy_idor = (business_logic_cli is None and not cfg.business_logic_audit and
+                   (cfg.idor_audit or getattr(args, "idor_audit", False)))
+    if business_logic_cli is None:
+        business_logic_cli = getattr(args, "idor_audit", None)
+    business_logic_audit = (cfg.business_logic_audit or cfg.idor_audit) if business_logic_cli is None else business_logic_cli
+    business_logic_inventory = None
+    business_run = None
+    business_error = None
+    if deployment_config := getattr(args, "deployment_config", None):
+        cfg.deployment_config = str(Path(deployment_config).expanduser().resolve())
     if getattr(args, "prompt_pack", None): cfg.prompt_pack = args.prompt_pack
     if getattr(args, "workers", None): cfg.max_workers = args.workers
     if (parallel := getattr(args, "parallel_llm", None)) is not None:
@@ -145,21 +221,20 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
         cfg.sbom_path = str(Path(args.scan_dir) / ".sbom.json")
     if os.environ.get("NVD_API_KEY"): cfg.nvd_api_key = os.environ["NVD_API_KEY"]
 
-    provider_cfg = load_provider_config(cfg.provider)
-    if provider_cfg.kind != "ollama" and config_path is not None \
-            and Path(config_path).resolve() == OLLAMA_PIPELINE.resolve():
-        print(f"error: {OLLAMA_PIPELINE.name} is for the ollama provider only, not '{cfg.provider}'",
-              file=sys.stderr)
-        return 2
-    keep_ollama_only_settings(cfg, provider_cfg.kind)
-    if provider_cfg.kind == "ollama":
-        print(f"→ облегчённый профиль Ollama ({Path(config_path).name if config_path else 'pipeline.yaml'}): "
-              f"вопросов на находку {cfg.max_tool_calls}, раундов проверки места вызова "
-              f"{cfg.callsite_search_rounds}, без перепроверки закрытий: "
-              f"{', '.join(cfg.skip_closure_audits) or 'нет'}, второй проход по подтверждённым: "
-              f"{'да' if cfg.verification.challenge_verdicts else 'нет'}, закрытое скриптами к модели "
-              f"не идёт: {'да' if cfg.closures_final else 'нет'}", file=sys.stderr)
+    provider_cfg = load_provider_config()
     if provider_cfg.leaves_the_perimeter: cfg.redact_secrets = True
+    from .. import provenance as provenance_mod
+
+    run_provenance = provenance_mod.create(
+        findings_path=findings_path,
+        source_roots=source_roots,
+        pipeline_path=config_path,
+        lsp_path=getattr(args, "lsp_config", None),
+        deployment_path=cfg.deployment_config,
+        provider=provider_cfg,
+        prompt_pack=cfg.prompt_pack,
+        dependency_manifest_root=manifest_root,
+    )
     log_path = attach_file_log(out)
     print(f"→ подробный лог: {log_path}", file=sys.stderr)
     if not getattr(args, "no_preflight", False) and not getattr(args, "_preflight_done", False):
@@ -168,7 +243,8 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
             return 2
     findings = ingest.load(findings_path)
     from ..ingest.dependency import qualify_composer_names, qualify_npm_names
-    if qualified := qualify_composer_names(findings, source_roots):
+    manifest_roots = [manifest_root, *source_roots[1:]] if manifest_root is not None else source_roots
+    if qualified := qualify_composer_names(findings, manifest_roots):
         print(f"→ {qualified} Composer package name(s) completed from composer.lock", file=sys.stderr)
     if cfg.sbom_path:
         from ..sca import sbom as sbom_mod
@@ -186,18 +262,46 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
             return 2
         findings.extend(gov_findings)
         print(f"→ govulncheck: {len(gov_findings)} authoritative traced finding(s)", file=sys.stderr)
+    business_findings = [
+        f.model_copy(update={"kind": "business_logic"}) for f in findings
+        if f.dependency is None and not f.misconfiguration and f.cwe in _BUSINESS_CWES
+    ]
+    business_ids = {f.finding_id for f in business_findings}
+    findings = [f for f in findings if f.finding_id not in business_ids]
     if getattr(args, "limit", None): findings = findings[:args.limit]
+    if business_logic_audit:
+        if not source_roots:
+            print("error: --business-logic-audit requires --source-root", file=sys.stderr)
+            return 2
+        endpoint_limit = getattr(args, "idor_limit", None)
+        if endpoint_limit is None:
+            endpoint_limit = cfg.idor_max_endpoints if legacy_idor else cfg.business_logic_max_endpoints
+        if min(endpoint_limit, cfg.business_logic_max_hashes) < 1:
+            print("error: business logic limits must be positive", file=sys.stderr)
+            return 2
+        from .. import business_logic as business_logic_mod
+
+        business_logic_inventory = business_logic_mod.discover(
+            source_roots,
+            endpoint_limit=endpoint_limit,
+            hash_limit=cfg.business_logic_max_hashes,
+            include_tests=cfg.idor_include_tests,
+        )
+        generated = business_logic_mod.to_findings(business_logic_inventory)
+        business_findings.extend(f for f in generated if not legacy_idor or f.cwe == "CWE-639")
+        print(
+            f"→ Business Logic audit: discovered {len(business_logic_inventory.endpoints.endpoints)} route/controller declaration(s), "
+            f"{len(business_logic_inventory.hash_candidates)} hash candidate(s) "
+            f"across {business_logic_inventory.files_scanned} source file(s)",
+            file=sys.stderr,
+        )
+        for warning in business_logic_inventory.warnings:
+            print(f"  ! Business Logic discovery: {warning}", file=sys.stderr)
     print(f"→ {len(findings)} finding(s) · provider {provider_cfg.name} ({provider_cfg.model})", file=sys.stderr)
+    if cfg.manual_review_cwes:
+        print("→ обязательный LLM; human review для confirmed/unknown: " + ", ".join(cfg.manual_review_cwes), file=sys.stderr)
     if cfg.redact_secrets:
         print("→ hosted provider: high-entropy literals are replaced by a description of their shape before the prompt leaves this machine", file=sys.stderr)
-
-    reuse_plan = None
-    if getattr(args, "reuse", None):
-        reuse_plan = reuse_mod.plan(findings, Path(args.reuse), reuse_mod.parse_redo(getattr(args, "redo", None)), current_model=provider_cfg.model, current_prompt_pack=cfg.prompt_pack)
-        findings = reuse_plan.fresh
-        print(f"→ reusing {len(reuse_plan.reused)} verdict(s), re-triaging {len(findings)} · {reuse_plan.counts}", file=sys.stderr)
-        if reuse_plan.stale_provenance:
-            print(f"  ! {reuse_plan.stale_provenance} reused verdict(s) came from different inputs — the report mixes provenance", file=sys.stderr)
 
     source = SourceResolver(source_roots) if source_roots else None
     if source: print(f"→ widening code context from {source.stats()['roots']} source root(s)", file=sys.stderr)
@@ -209,7 +313,7 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
             print(f"  ! {problem}", file=sys.stderr)
         symbols = LSPService(lsp_cfg, source_roots)
         print("→ language servers enabled (definitions and reachability)", file=sys.stderr)
-    required_present = lsp_required_languages(findings, lsp_cfg, cfg.scope.only_ecosystems)
+    required_present = lsp_required_languages(findings + business_findings, lsp_cfg, cfg.scope.only_ecosystems)
     if required_present:
         langs = ", ".join(required_present)
         if symbols is None:
@@ -222,7 +326,7 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
     if symbols is not None:
         # Every server the findings or the project's own code need, started now: the log
         # shows which ones are alive.
-        wanted = set(lsp_present_languages(findings, lsp_cfg, cfg.scope.only_ecosystems))
+        wanted = set(lsp_present_languages(findings + business_findings, lsp_cfg, cfg.scope.only_ecosystems))
         for lang in sorted(wanted | set(symbols.project_languages())):
             err = symbols.ensure_ready(lang)
             server = ((lsp_cfg.servers.get(lang) or {}).get("command") or ["?"])[0]
@@ -234,20 +338,38 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
 
     out.mkdir(parents=True, exist_ok=True)
     journal_path = out / f"verdicts-{provider_cfg.name}.jsonl.partial"
+    business_path = out / f"business-logic-verdicts-{provider_cfg.name}.jsonl"
+    idor_path = out / f"idor-verdicts-{provider_cfg.name}.jsonl"
     wanted = {f.finding_id for f in findings}
-    recovered = [r for r in audit.Journal.recover(journal_path) if r.finding_id in wanted]
+    finding_by_id = {f.finding_id: f for f in findings}
+    resume_key = str(run_provenance.get("resume_key") or "")
+    candidates = []
+    if run_provenance.get("source_commit"):
+        candidates = [r for r in audit.Journal.recover(journal_path, resume_key) if r.finding_id in wanted]
+    recovered = [
+        r for r in candidates
+        if not r.error
+        and r.fingerprint == reuse_mod.fingerprint(finding_by_id[r.finding_id])
+        and (r.model is None or r.model == provider_cfg.model)
+        and not review_policy.selected(finding_by_id[r.finding_id].cwe, cfg.manual_review_cwes)
+    ]
+    if skipped := len(candidates) - len(recovered):
+        print(f"→ mandatory LLM + human review: re-triaging {skipped} recovered verdict(s)", file=sys.stderr)
     if recovered:
         done_ids = {r.finding_id for r in recovered}
         before = len(findings)
         findings = [f for f in findings if f.finding_id not in done_ids]
         print(f"→ resuming an interrupted run: {len(recovered)} verdict(s) already decided, {len(findings)} of {before} left", file=sys.stderr)
 
+    stem = provider_cfg.name
+    password_hashers = [item.as_dict() for item in business_logic_inventory.password_hashers] if business_logic_inventory else []
     from ..sca.govulncheck import GovulncheckUnavailable
     client = build_client(provider_cfg)
     try:
-        with audit.Journal(journal_path, cfg.prompt_pack) as journal:
+        with audit.Journal(journal_path, cfg.prompt_pack, run_provenance) as journal:
             try:
-                pipeline = TriagePipeline(client, provider_cfg, cfg, source=source, symbols=symbols)
+                pipeline = TriagePipeline(client, provider_cfg, cfg, source=source, symbols=symbols,
+                                          dependency_manifest_root=manifest_root)
             except GovulncheckUnavailable as exc:
                 print(f"error: граф вызовов запрошен, но недоступен — {exc}", file=sys.stderr)
                 return 2
@@ -256,16 +378,103 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
                       file=sys.stderr)
                 for line in pipeline.repository_components:
                     print(f"  · {line}", file=sys.stderr)
+            remaining_findings = list(findings)
+            current: dict[str, TriageRecord] = {}
+
+            def save_main_record(record):
+                journal.append(record)
+                current[record.finding_id] = record
+
             try:
-                run = pipeline.run(findings, progress=progress, on_record=journal.append)
+                run = pipeline.run(remaining_findings, progress=progress, on_record=save_main_record)
             except LLMAuthError as exc:
-                print(f"\nerror: {exc}\n       прогон остановлен; готовые вердикты сохранены в {journal_path}, "
-                      "повторный запуск продолжит с места остановки", file=sys.stderr)
-                return 2
+                scoped = scope_filter.apply(remaining_findings, cfg.scope)
+                run = TriageRun(
+                    records=[current.get(f.finding_id) or _error_record(f, provider_cfg, exc)
+                             for f in scoped.kept] + scoped.excluded,
+                    provider=provider_cfg.name,
+                    model=provider_cfg.model,
+                    prompt_pack=cfg.prompt_pack,
+                    deployment_config=pipeline.deployment.config_path,
+                    deployment_config_sha256=pipeline.deployment.config_sha256,
+                    scope_excluded=scoped.counts,
+                    spend_usd=float(getattr(client, "spend_usd", 0.0) or 0.0),
+                    model_calls=int(getattr(client, "calls", 0) or 0),
+                )
+                business_error = (
+                    f"Основная SAST-фаза прервана: {exc}. Business Logic не запускалась. "
+                    "Завершённые и неудачные SAST-находки сохранены в итоговых отчётах."
+                )
+                print(f"\nerror: {exc}\n       {business_error} Журнал для продолжения: {journal_path}",
+                      file=sys.stderr)
             run.records.extend(recovered)
-            if reuse_plan:
-                run.records.extend(reuse_plan.reused)
-                run.reuse = reuse_plan.summary()
+            run.records = [review_policy.enforce(r, cfg.manual_review_cwes) for r in run.records]
+            run.coverage = coverage_report.read(findings_path if findings_path.is_dir() else findings_path.parent)
+            run.provenance = dict(run_provenance)
+            for gap in run.coverage.gaps(): print(f"  ! {gap}", file=sys.stderr)
+            audit.write_jsonl(run, out / f"verdicts-{stem}.jsonl")
+            audit.write_summary(run, out / f"summary-{stem}.json")
+            run_manifest = audit.write_manifest(run, out / f"run-manifest-{stem}.json")
+            print(f"→ run manifest: {run_manifest}", file=sys.stderr)
+            if (business_logic_audit or business_findings) and not business_error:
+                idor_findings = [f for f in business_findings if f.cwe == "CWE-639"]
+                other_logic_findings = [f for f in business_findings if f.cwe != "CWE-639"]
+                checkpoint = (f"Снимок по завершении SAST. В отдельные очереди передано "
+                              f"IDOR {len(idor_findings)}, остальная бизнес-логика {len(other_logic_findings)}.")
+                _write_reports(out, run, None, [checkpoint], password_hashers)
+                stage_results = []
+                for stage_name, stage_findings, stage_path in (
+                    ("IDOR", idor_findings, idor_path),
+                    ("остальная бизнес-логика", other_logic_findings, business_path),
+                ):
+                    if not stage_findings:
+                        continue
+                    _PROGRESS_STATE.clear()
+                    calls_before = int(getattr(client, "calls", 0) or 0)
+                    spend_before = float(getattr(client, "spend_usd", 0.0) or 0.0)
+                    pending = stage_path.with_suffix(".jsonl.partial")
+                    by_id = {f.finding_id: f for f in stage_findings}
+                    completed = {
+                        r.finding_id: r for r in audit.Journal.recover(pending, resume_key)
+                        if run_provenance.get("source_commit")
+                        and r.finding_id in by_id and r.model == provider_cfg.model and not r.error
+                        and r.fingerprint == reuse_mod.fingerprint(by_id[r.finding_id])
+                        and not review_policy.selected(by_id[r.finding_id].cwe, cfg.manual_review_cwes)
+                    }
+                    current = {}
+                    try:
+                        with audit.Journal(pending, cfg.prompt_pack, run_provenance) as stage_journal:
+                            def save_record(record):
+                                stage_journal.append(record)
+                                current[record.finding_id] = record
+
+                            stage_run = pipeline.run(
+                                [f for f in stage_findings if f.finding_id not in completed],
+                                progress=progress, on_record=save_record)
+                    except Exception as exc:
+                        finished = {**completed, **current}
+                        business_error = (f"Проверка {stage_name} прервана. Готовых записей "
+                                          f"{len(finished)} из {len(stage_findings)}. {type(exc).__name__}: {exc}")
+                        print(f"error: {business_error} · журнал {pending}", file=sys.stderr)
+                        stage_run = replace(
+                            run, records=[finished.get(f.finding_id) or _error_record(f, provider_cfg, exc)
+                                          for f in stage_findings],
+                            coverage=None, reuse=None, scope_excluded={},
+                            model_calls=int(getattr(client, "calls", 0) or 0),
+                            spend_usd=float(getattr(client, "spend_usd", 0) or 0))
+                    else:
+                        stage_run.records.extend(completed.values())
+                    stage_run.model_calls -= calls_before
+                    stage_run.spend_usd = (stage_run.spend_usd or 0) - spend_before
+                    stage_run.provenance = dict(run_provenance)
+                    audit.write_jsonl(stage_run, stage_path)
+                    audit.write_summary(stage_run, out / f"{stage_path.stem.replace('-verdicts-' + stem, '')}-summary-{stem}.json")
+                    stage_results.append(stage_run)
+                if stage_results:
+                    business_run = replace(run, records=[r for stage in stage_results for r in stage.records],
+                                           model_calls=sum(stage.model_calls for stage in stage_results),
+                                           spend_usd=sum(stage.spend_usd or 0 for stage in stage_results),
+                                           coverage=None, reuse=None, scope_excluded={})
     finally:
         client.close()
         from ..sca.codeql_runner import close_servers
@@ -274,15 +483,34 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
             print(f"→ language server: {symbols.stats}", file=sys.stderr)
             symbols.close()
     if source: print(f"→ code context: {source.stats()}", file=sys.stderr)
-    run.coverage = coverage_report.read(findings_path if findings_path.is_dir() else findings_path.parent)
-    for gap in run.coverage.gaps(): print(f"  ! {gap}", file=sys.stderr)
-    stem = provider_cfg.name
-    audit.write_jsonl(run, out / f"verdicts-{stem}.jsonl")
+    business_warnings = list(business_logic_inventory.warnings) if business_logic_inventory else []
+    if business_error:
+        business_warnings.append(business_error)
+    if business_logic_inventory is not None:
+        inventory_path = out / f"business-logic-inventory-{stem}.json"
+        payload = {
+            "password_hashers": password_hashers,
+            "endpoints": [endpoint.as_dict() for endpoint in business_logic_inventory.endpoints.endpoints],
+            "hash_candidates": [
+                {"file_path": path, "line": line, "expression": expression, "cwe": cwe}
+                for path, line, expression, cwe in business_logic_inventory.hash_candidates
+            ],
+            "warnings": business_warnings,
+            "files_scanned": business_logic_inventory.files_scanned,
+            "testcases_executed": False,
+            "findings": [r.model_dump(mode="json") for r in (business_run.records if business_run else [])],
+        }
+        inventory_path.parent.mkdir(parents=True, exist_ok=True)
+        inventory_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"→ Business Logic inventory: {inventory_path}", file=sys.stderr)
+    report = _write_reports(out, run, business_run, business_warnings, password_hashers)
+    if business_error:
+        print(report)
+        return 2
     journal_path.unlink(missing_ok=True)
-    audit.write_summary(run, out / f"summary-{stem}.json")
-    title = f"AppSec-триаж — {provider_cfg.name}"
-    report = html.write(run, out / f"report-{stem}.html", title=title)
-    html.write(run, out / f"report-{stem}-ru.html", title=title, russian=True)
+    if business_run is not None:
+        business_path.with_suffix(".jsonl.partial").unlink(missing_ok=True)
+        idor_path.with_suffix(".jsonl.partial").unlink(missing_ok=True)
     from ..report import upgrades as upgrades_mod
     steps = upgrades_mod.plan(run.records)
     if steps:
@@ -291,17 +519,16 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
         print(f"→ {upgrades_mod.summary(steps)} -> {out / f'upgrade-plan-{stem}.json'}", file=sys.stderr)
     from ..models import VerdictLabel
     counts = run.counts()
-    proven = sum(1 for r in run.records if r.verdict.verdict is VerdictLabel.confirmed and (r.sca is None or r.sca.outcome in _PROVEN_OUTCOMES))
+    proven = sum(1 for r in run.in_scope if r.verdict.verdict is VerdictLabel.confirmed and (r.sca is None or r.sca.outcome in _PROVEN_OUTCOMES))
     unproven = counts["confirmed"] - proven
-    print(f"\n  доказано {proven} · не закрыто {unproven} · закрыто {counts['false_positive']} · на человека {sum(1 for r in run.records if r.verdict.requires_human_review)} · corrected {sum(1 for r in run.records if r.overrides)} · errors {sum(1 for r in run.records if r.error)} · ${run.total_cost_usd:.4f}" + (f" ({run.model_calls} запросов)" if run.model_calls else ""), file=sys.stderr)
-    total = len(run.records) or 1
-    settled = sum(1 for r in run.records if not r.verdict.requires_human_review)
-    target = getattr(cfg.queue, "auto_decide_target_pct", 70.0)
-    print(f"  решено без человека: {settled}/{len(run.records)} ({100 * settled / total:.0f}%, цель ≥{target:.0f}%)",
+    print(f"\n  доказано {proven} · не закрыто {unproven} · автозакрыто {run.auto_closed} · на человека {sum(1 for r in run.records if r.verdict.requires_human_review)} · corrected {sum(1 for r in run.records if r.overrides)} · errors {sum(1 for r in run.records if r.error)} · ${run.total_cost_usd:.4f}" + (f" ({run.model_calls} запросов)" if run.model_calls else ""), file=sys.stderr)
+    total = len(run.in_scope) or 1
+    settled = sum(1 for r in run.in_scope if not r.verdict.requires_human_review)
+    print(f"  решено без человека: {settled}/{len(run.in_scope)} ({100 * settled / total:.0f}%)",
           file=sys.stderr)
-    if 100 * settled / total < target:
-        print(f"  ! ниже цели: {len(run.records) - settled} находок ждут человека — "
-              "см. summary (decided_by, dependency_priority) и лог", file=sys.stderr)
+    print(f"  подходят для авторешения: {run.auto_eligible} · автозакрыто {run.auto_closed} · "
+          f"решено без человека среди подходящих {run.auto_decided_eligible}/{run.auto_eligible} "
+          f"({run.auto_decision_pct:.1f}%)", file=sys.stderr)
     priorities = {p: sum(1 for r in run.records if r.sca is not None and r.sca.priority == p)
                   for p in ("critical", "high", "medium", "low")}
     if any(priorities.values()):
@@ -316,15 +543,32 @@ def run_triage(args: argparse.Namespace, findings_path: Path, out: Path, source_
         print(f"  ! уверенность модели почти не различается (σ={spread['stdev']}, "
               f"{spread['distinct']} значений на {spread['n']} вердиктов) — порог автоприменения ничего не решает",
               file=sys.stderr)
-    dependency_records = [r for r in run.records if r.kind == "dependency"]
-    if cfg.resolve_vulnerable_symbols and dependency_records and not any(r.sca is not None for r in dependency_records):
-        print(f"  ! цепочка проверки зависимостей не отработала ни по одной из {len(dependency_records)} находок — вердикты по зависимостям недостоверны (см. лог)", file=sys.stderr)
-        return 1
-    lsp_gated = sum(1 for r in run.records if any(o.startswith("lsp_required_no_answer") for o in r.overrides))
-    if lsp_gated: print(f"  ! {lsp_gated} closure(s) rejected: the mandatory language server gave no answer for them", file=sys.stderr)
     print(report)
+    problems = quality_problems(
+        run,
+        business_run,
+        require_manifest=getattr(args, "cmd", "") == "run",
+        dependency_chain_required=cfg.resolve_vulnerable_symbols,
+        tool_calling_failed=bool(getattr(client, "_native_tools_rejected", False)),
+    )
+    if business_logic_audit:
+        problems.extend(f"business-logic coverage: {warning}" for warning in business_warnings)
+    if problems:
+        for problem in problems:
+            print(f"  ! incomplete run: {problem}", file=sys.stderr)
+        if not getattr(args, "allow_partial", False):
+            print("  ✗ quality gate: прогон неполный (exit 2); отчёт сохранён. "
+                  "Исправьте покрытие или явно подтвердите деградацию через --allow-partial", file=sys.stderr)
+            return 2
+        print("  ! --allow-partial: деградированный отчёт принят явно", file=sys.stderr)
     fail_on = getattr(args, "fail_on", "none")
-    gate_n = gate_count(fail_on, counts)
+    gate_counts = dict(counts)
+    pending_fp = run.false_positive_pending_review
+    if business_run is not None:
+        for label, count in business_run.counts().items():
+            gate_counts[label] += count
+        pending_fp += business_run.false_positive_pending_review
+    gate_n = gate_count(fail_on, gate_counts, pending_fp)
     if gate_n is not None:
         if gate_n:
             what = "confirmed vuln(s)" if fail_on == "confirmed" else "finding(s) needing review"

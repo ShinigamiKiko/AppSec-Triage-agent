@@ -346,9 +346,7 @@ def evaluate(finding: Finding, cfg: HeuristicsConfig) -> HeuristicResult:
     toward_confirmed = any(s.direction == "toward_confirmed" for s in signals)
     hard_fp = False
     hard_fp_reason = None
-    if in_test_path and not toward_confirmed:
-        hard_fp, hard_fp_reason = True, "finding is inside a test-only path"
-    elif cfg.autoclose_on_hard_fp and not toward_confirmed:
+    if cfg.autoclose_on_hard_fp and not toward_confirmed:
         if "template_expression" in names:
             hard_fp, hard_fp_reason = True, "literal is a config template expression"
         elif "uuid_literal" in names and in_noisy:

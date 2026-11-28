@@ -23,7 +23,8 @@ SEARCH_ENTRIES = 80000
 _EXTENSIONS = frozenset({
     ".php", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rb", ".java", ".kt", ".kts",
     ".cs", ".c", ".h", ".cpp", ".hpp", ".cc", ".rs", ".swift", ".scala", ".vue", ".svelte", ".twig", ".sh",
-    ".yaml", ".yml", ".xml", ".json",
+    ".yaml", ".yml", ".xml", ".json", ".toml", ".ini", ".neon", ".conf",
+    ".hbs", ".handlebars", ".ejs", ".pug", ".astro", ".jinja", ".jinja2", ".j2",
 })
 _SPECIAL_FILES = frozenset({
     "dockerfile", "dockerfile.prod", "dockerfile.dev", "go.mod", "go.sum",
@@ -33,7 +34,7 @@ _EXCLUDED = frozenset({
     ".git", ".svn", ".hg", "vendor", "node_modules", ".ssh", ".aws", ".gnupg", "secrets", "keys",
     "__pycache__", ".venv", "venv",
 })
-_CODE_EXTENSIONS = _EXTENSIONS - {".yaml", ".yml", ".xml", ".json"}
+_CODE_EXTENSIONS = _EXTENSIONS - {".yaml", ".yml", ".xml", ".json", ".toml", ".ini", ".neon", ".conf"}
 _INSTALLED = frozenset({"vendor", "node_modules"})
 
 
@@ -59,8 +60,8 @@ _PLACEHOLDER = re.compile(r"%env\([^\r\n]*?\)%|\$\{[^\r\n}]+\}")
 _STATIC_NOTE = (
     "Repository evidence is static, not effective runtime configuration. File order is preserved; "
     "environment overrides are labeled, not merged. Imports are text only, never executed. "
-    "Absent evidence is not proof a feature is disabled, unless a search under WHAT THE CODE WALK "
-    "CHECKED read the project's whole code and configuration and says so."
+    "Absent evidence is not proof a feature is disabled. A negative search is decisive only "
+    "for its stated scope and only when its fact says 'search complete'; INCOMPLETE never proves absence."
 )
 
 
@@ -87,17 +88,18 @@ def _search_fact(pattern: str, matches: int, files_hit: int, scanned: int, in_te
                  *, truncated: bool, samples: list[str] | None = None, package: str = "") -> str:
     """One quotable line: what a search read and what it found — an absence included."""
     scope = (f"the installed package {package} (its tests excluded)" if package else
-             "the project's own code and configuration (tests, docker-compose and installed "
-             "packages excluded)")
+             "the project's own code and configuration (tests and installed packages excluded)")
     if matches:
         found = f"{matches} match(es) in {files_hit} of {scanned} files of {scope}; the lines are under REPOSITORY EVIDENCE"
     else:
         found = f"no match in {scanned} files of {scope}"
     tail = ""
     if in_tests:
-        tail += f"; {in_tests} more in test and docker-compose files, not production"
+        tail += f"; {in_tests} more in test files, outside the production-code scope"
     if truncated:
-        tail += "; the search stopped at its file limit, so an absence is not established"
+        tail += "; INCOMPLETE: the search hit a file/entry/read limit or skipped files, so absence is not established"
+    else:
+        tail += "; search complete for this scope"
     if samples:
         tail += "; matched lines: " + " | ".join(samples)
     return f"search_code «{pattern}» → {found}{tail}"
@@ -210,6 +212,7 @@ class RepositoryEvidence:
         self.source = source
         self.max_chars = max(0, max_chars)
         self._walks: dict[tuple, tuple[list[Path], list[str]]] = {}
+        self._walk_coverage: dict[tuple, bool] = {}
         self._texts: dict[Path, tuple[list[str], str] | None] = {}
         self._tests: dict[Path, bool] = {}
         self._scopes: dict[str, tuple[str, str]] = {}
@@ -303,8 +306,11 @@ class RepositoryEvidence:
         if cached is None:
             probe = SimpleNamespace(context_notes=[])
             cached = (walk(probe), list(probe.context_notes))
+            complete = not any("truncated" in note.lower() or "unreadable" in note.lower()
+                               for note in cached[1])
             with self._cache_lock:
                 cached = self._walks.setdefault(key, cached)
+                self._walk_coverage[key] = complete
         paths, notes = cached
         for note in notes:
             self._note(pkg, note)
@@ -632,6 +638,7 @@ class RepositoryEvidence:
                 skipped = 0
                 in_tests = 0
                 scanned = 0
+                unreadable = 0
                 files_hit = 0
                 package = str(request.get("package") or "").strip().strip("/")
                 if package and (not _PACKAGE_NAME.match(package) or ".." in package):
@@ -639,6 +646,9 @@ class RepositoryEvidence:
                     continue
                 candidates = (self._package_paths(pkg, package) if package
                               else self._paths(pkg, SEARCH_FILES, SEARCH_ENTRIES))
+                walk_key = (("package", package, SEARCH_FILES) if package
+                            else ("tree", SEARCH_FILES, SEARCH_ENTRIES))
+                walk_complete = self._walk_coverage.get(walk_key, False)
                 scope, problem = self._package_scope(package) if package else ("", "")
                 if package and not candidates:
                     self._fact(pkg, f"search_code «{pattern}» in {package} → "
@@ -651,6 +661,7 @@ class RepositoryEvidence:
                         continue
                     found = self._scan(path)
                     if found is None:
+                        unreadable += 1
                         continue
                     lines, whole = found
                     if self._is_test(path):
@@ -673,10 +684,12 @@ class RepositoryEvidence:
                         self._note(pkg, "Search windows truncated at match limit.")
                         break
                 if in_tests:
-                    self._note(pkg, f"search_code skipped {in_tests} match(es) of {pattern!r} in test and "
-                                    "docker-compose files: not production code.")
+                    self._note(pkg, f"search_code skipped {in_tests} match(es) of {pattern!r} in test files; "
+                                    "those matches are outside the production-code search scope.")
+                incomplete = (not walk_complete or len(candidates) >= SEARCH_FILES or skipped > 0
+                              or unreadable > 0 or matches >= MAX_LOCATIONS)
                 self._fact(pkg, _search_fact(pattern, matches, files_hit, scanned, in_tests,
-                                             truncated=len(candidates) >= SEARCH_FILES, samples=samples,
+                                             truncated=incomplete, samples=samples,
                                              package=scope))
                 if skipped:
                     self._note(pkg, f"search_code did not read {skipped} source file(s) a language server "

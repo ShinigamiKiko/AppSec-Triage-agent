@@ -496,7 +496,7 @@ def _named_candidates(advisory: Advisory) -> VulnerableSymbol | None:
     return symbol
 
 
-def _listed_symbols(advisory: Advisory) -> VulnerableSymbol | None:
+def listed_symbols(advisory: Advisory) -> VulnerableSymbol | None:
     """The advisory's own symbol list, turned into things to search for."""
     prefix = (advisory.package or "").strip("/")
     candidates: list[tuple[str, str]] = []
@@ -741,7 +741,7 @@ class SymbolResolver:
             package_paths=tuple(advisory.import_paths),
         )
         if advisory.symbols:
-            listed = _listed_symbols(advisory)
+            listed = listed_symbols(advisory)
             if listed is not None:
                 return listed
         if advisory.import_paths and not advisory.symbols and not advisory.fix_refs:

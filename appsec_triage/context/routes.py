@@ -1,4 +1,4 @@
-"""Which PHP code is an HTTP entry point — read from the routing, not the LSP."""
+"""HTTP entry points and nearby source files derived from route registrations."""
 
 from __future__ import annotations
 
@@ -46,11 +46,31 @@ class Route:
     path: str | None = None
     http_methods: str | None = None
     declared_by: str = "attribute"
+    language: str = "php"
+    # What the registration itself shows running before the handler: middleware,
+    # guards, interceptors, decorators. Read lexically, so a name is a lead to
+    # inspect, not proof that it checks anything.
+    middleware: list[str] = field(default_factory=list)
+    registration: str = ""
+    mounts: list[str] = field(default_factory=list)
 
     def describe(self) -> str:
         verb = self.http_methods or "any method"
-        where = f"{self.class_name}::{self.method}" if self.class_name else self.method
-        return f"{where} is routed ({verb} {self.path or 'path not parsed'}, via {self.declared_by})"
+        if self.language == "php":
+            where = f"{self.class_name}::{self.method}" if self.class_name else self.method
+        else:
+            where = f"{self.class_name}.{self.method}" if self.class_name else self.method
+        text = f"{where} is routed ({verb} {self.path or 'path not parsed'}, via {self.declared_by})"
+        if self.language == "php":
+            return text
+        if self.registration:
+            text = f"{text} at {self.registration}"
+        if self.mounts:
+            text = f"{text}, wired at {' -> '.join(self.mounts)}"
+        if self.middleware:
+            return f"{text}. Middleware in the registration chain: {', '.join(self.middleware)}"
+        return (f"{text}. No middleware visible at the registration "
+                "(it may still be applied where the router or server is built)")
 
 
 @dataclass(slots=True)
@@ -66,19 +86,31 @@ class RouteIndex:
         return bool(self.routes)
 
     def enclosing(self, file_path: str, line: int) -> Route | None:
-        """The routed method containing this line, if any."""
+        """The first registration of a routed handler containing this line."""
+        return next(iter(self.enclosing_all(file_path, line)), None)
+
+    def enclosing_all(self, file_path: str, line: int) -> list[Route]:
+        """Registrations covering this line, including different middleware chains."""
         needle = file_path.replace("\\", "/").lstrip("./")
+        if not needle or line < 1:
+            return []
+        matches = []
         for route in self.routes:
             haystack = route.file_path.replace("\\", "/")
-            if not (haystack.endswith(needle) or needle.endswith(haystack)):
+            same_path = (haystack == needle or haystack.endswith("/" + needle) or needle.endswith("/" + haystack))
+            if route.language == "php":
+                same_path = haystack.endswith(needle) or needle.endswith(haystack)
+            if not same_path:
                 continue
-            if route.line <= line <= route.end_line:
-                return route
-        return None
+            matches.append(route)
+        if matches and matches[0].language != "php" and len({route.file_path for route in matches}) != 1:
+            return []
+        return [route for route in matches if route.line <= line <= route.end_line]
 
     def perimeter(self, file_path: str) -> tuple[int, list[str]] | None:
         """How many hops from an HTTP entry point this file sits, and via what."""
-        if self._perimeter is None:
+        needle = file_path.replace("\\", "/").lstrip("./")
+        if not needle.lower().endswith(".php") or self._perimeter is None:
             return None
         key = _stem(file_path)
         hop = self._perimeter.get(key)
@@ -225,6 +257,20 @@ def build_index(roots: list[Path]) -> RouteIndex:
         _parse_yaml_routes(root, index)
     if index.routes:
         _build_perimeter(references, index)
+    from . import routes_go, routes_js
+
+    for reader in (routes_go, routes_js):
+        remaining = _MAX_FILES
+        for root in (Path(path) for path in roots):
+            if remaining <= 0 or not root.is_dir():
+                continue
+            routes, scanned = reader.discover(root, remaining)
+            index.routes.extend(routes)
+            index.files_scanned += scanned
+            remaining -= scanned
+        if remaining <= 0:
+            log.warning("%s hit the %d-file route index budget", reader.__name__, _MAX_FILES)
+    if index.routes:
         log.info(
             "route index: %d HTTP entry points across %d files; %d files within %d hops of one",
             len(index.routes),

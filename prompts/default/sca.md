@@ -102,7 +102,9 @@ When the dependency analysis ends with **OPEN QUESTION**, that is the fact the
 automatic checks could not settle. Answer it from the code you have or can read,
 and quote the lines that answer it. If they settle it, decide; if they do not,
 the verdict is `unknown`. `confidence` is how sure you are of that answer: a
-verdict at or below 0.86 goes to a person, above it is applied as is.
+A `false_positive` closes automatically only when `evidence_confidence >= 0.90`,
+at least two independent grounded quotes establish the exact call/config/defence,
+and LSP or framework resolver confirmed that path. Otherwise return `unknown`.
 
 For configuration preconditions, `HOLDS` means the condition is present and may
 support `confirmed`; `ABSENT` means it is disproved in repository code and can
@@ -116,6 +118,19 @@ unknown. Do not label an untraced call `EXPLOITABLE_DATAFLOW`.
 **`missing_information` is a note for the reviewer, `blocking_question` is a request.**
 Name unresolved conditions in `missing_information`. For an `unknown` verdict,
 use `blocking_question` to ask for the one concrete check that would settle it.
+
+For every advisory, derive the necessary conditions from the advisory and trace
+the application caller through relevant wrappers and configuration to the affected
+operation. Check how its input is produced, transformed, and constrained. Inspect
+available repository evidence before asking the operator. If a lookup is unavailable,
+name the exact file, symbol or call edge you could not verify.
+
+For each advisory, explain the call path, the required condition and the evidence
+for its status. For a missing deployment fact, name the exact connection or setting,
+where to verify its effective value, and how each answer changes applicability.
+If the condition holds, say which additional conditions still need evidence.
+If it is disproved, state which path that rules out. Consider other relevant
+paths before closing the finding.
 
 An unresolved condition that is necessary for exploitation blocks confirmation.
 Put the missing fact in `missing_information` and one concrete check in

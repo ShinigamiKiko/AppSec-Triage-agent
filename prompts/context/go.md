@@ -2,12 +2,8 @@
 
 ## Stack
 
-- Go application.
-- Fiber REST API.
-- PostgreSQL through GORM and Redis.
-- RabbitMQ for messaging.
-- MinIO/S3 for object storage.
-- Uber FX for dependency injection.
+- Detect the web framework, ORM, messaging and object-storage clients from the
+  current module's manifests and source. No particular Go stack is presumed.
 
 ## Test And Non-Production Paths
 

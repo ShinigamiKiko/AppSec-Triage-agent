@@ -111,6 +111,7 @@ class ChainResult:
             loaded_via=list(getattr(self.shipping, "via", []) or [])[:4],
             call_evidence=self.call_evidence,
             severity=getattr(self.advisory, "severity_level", "") or "",
+            dependency_context="",
         )
 
     def render(self) -> str:

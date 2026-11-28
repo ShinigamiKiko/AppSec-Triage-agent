@@ -16,15 +16,6 @@ log = logging.getLogger(__name__)
 SECTION = "Test And Non-Production Paths"
 _BULLET = re.compile(r"^\s*[-*]\s+`([^`]+)`")
 
-LOCAL_ENVIRONMENT_FILES = ("docker-compose*.yml", "docker-compose*.yaml",
-                           "compose.yml", "compose.yaml", "compose.*.yml", "compose.*.yaml")
-
-
-def is_local_environment(path) -> bool:
-    name = PurePosixPath(str(path or "").replace("\\", "/")).name.lower()
-    return bool(name) and any(fnmatch.fnmatchcase(name, pattern) for pattern in LOCAL_ENVIRONMENT_FILES)
-
-
 @dataclass(frozen=True, slots=True)
 class TestPaths:
     directories: tuple[str, ...] = ()
@@ -34,8 +25,6 @@ class TestPaths:
         parts = PurePosixPath(str(path).replace("\\", "/")).parts
         if not parts:
             return False
-        if is_local_environment(parts[-1]):
-            return True
         if any(part.lower() in self.directories for part in parts[:-1]):
             return True
         return any(fnmatch.fnmatchcase(parts[-1], pattern) for pattern in self.files)

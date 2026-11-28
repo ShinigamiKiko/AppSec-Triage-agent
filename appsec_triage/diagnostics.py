@@ -38,11 +38,11 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         ok = False
         print(f"  FAILED: {exc}")
 
-    print("providers:")
+    print("provider:")
     for name in list_providers():
         try:
-            cfg = load_provider_config(name)
-            print(f"  {name}: ok ({cfg.kind}/{cfg.model})")
+            cfg = load_provider_config()
+            print(f"  {name}: ok ({cfg.model} at {cfg.base_url})")
         except ConfigError as exc:
             print(f"  {name}: {exc}")
 
@@ -72,6 +72,11 @@ def _doctor_sca() -> None:
         print("  cdxgen: MISSING — граф зависимостей построить нечем: "
               "прямые и транзитивные пакеты не различить, а совет «что обновлять» "
               "будет неверным. `npm install -g @cyclonedx/cdxgen`")
+    govulncheck = shutil.which("govulncheck")
+    if govulncheck:
+        print(f"  govulncheck: ok ({govulncheck})")
+    else:
+        print("  govulncheck: MISSING — Go reachability и stdlib advisory будут неполными")
     print("  базы уязвимостей: нужен доступ к osv.dev, github.com, "
           "api.first.org (EPSS), cisa.gov (KEV)")
 
