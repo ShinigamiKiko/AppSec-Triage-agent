@@ -165,7 +165,8 @@ def resolve(cwe: str | None, pack: str = "default", kind: str | None = None) -> 
 
 
 def render_system(
-    cwe: str | None, pack: str = "default", stack_section: str = "", kind: str | None = None
+    cwe: str | None, pack: str = "default", stack_section: str = "", kind: str | None = None,
+    *, for_challenge: bool = False,
 ) -> tuple[str, Prompt]:
     """Compose the system prompt: base + CWE specialization + stack conventions."""
     prompt = resolve(cwe, pack, kind)
@@ -185,6 +186,10 @@ def render_system(
         parts.append(fragment.body)
     if stack_section:
         parts.append(stack_section)
+    # The second pass has its own schema. Sending both contracts invites
+    # a second verdict where the caller expects an explicit review.
+    if not for_challenge and (contract := load_pack(pack).get("_verdict")):
+        parts.append(contract.body)
     return _with_training_context("\n\n---\n\n".join(parts)), prompt
 
 

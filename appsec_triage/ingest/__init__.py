@@ -80,13 +80,24 @@ def _is_secret_family(cwe: str | None) -> bool:
     return bool(cwe) and cwe.upper() in SECRET_FAMILY_CWES
 
 
+def _review_identity(finding: Finding) -> tuple:
+    """A shared location alone does not identify a dependency version or business operation."""
+    if finding.dependency:
+        return (finding.kind, finding.rule_id, finding.dependency.model_dump_json())
+    if finding.kind in {"dependency", "business_logic"} or finding.cwe == "CWE-639":
+        return (finding.kind, finding.finding_id)
+    return (finding.kind,)
+
+
 def _dedupe(findings: list[Finding]) -> list[Finding]:
     """Two decisions collapse into one, and the agreement is kept as evidence."""
     exact: dict[tuple, Finding] = {}
     for f in findings:
         key = (
-            f.scanner, f.cwe, f.rule_id, f.code_context.file_path,
-            f.code_context.start_line, (f.code_context.snippet or "")[:200],
+            _review_identity(f), f.scanner, f.cwe, f.rule_id, f.code_context.file_path,
+            f.code_context.start_line, f.code_context.snippet or "",
+            f.source, f.sink, tuple(f.sanitizers),
+            tuple((s.file_path, s.line, s.role, s.message) for s in f.trace),
         )
         if key not in exact or _richness(f) > _richness(exact[key]):
             exact[key] = f
@@ -94,7 +105,11 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
     groups: dict[tuple, list[Finding]] = {}
     for f in exact.values():
         cwe_key = "secret-family" if _is_secret_family(f.cwe) else f.cwe
-        groups.setdefault((cwe_key, f.code_context.file_path, f.code_context.start_line), []).append(f)
+        path = tuple((step.file_path, step.line, step.role, step.message) for step in f.trace)
+        # Unknown intermediate steps cannot establish that two findings describe one path.
+        incomplete_path = (f.scanner, f.rule_id) if not (f.source and f.sink and path) else ()
+        groups.setdefault((_review_identity(f), cwe_key, f.code_context.file_path, f.code_context.start_line,
+                           f.source, f.sink, tuple(f.sanitizers), path, incomplete_path), []).append(f)
 
     merged: list[Finding] = []
     for members in groups.values():
@@ -102,17 +117,6 @@ def _dedupe(findings: list[Finding]) -> list[Finding]:
         others = sorted({m.scanner for m in members} - {primary.scanner})
         merged.append(primary.model_copy(update={"corroborated_by": others}) if others else primary)
 
-        seen = {_rule_name(primary.rule_id)}
-        for m in sorted(members, key=_richness, reverse=True):
-            if (
-                m is not primary
-                and m.scanner == primary.scanner
-                and m.rule_id != primary.rule_id
-                and _rule_name(m.rule_id) not in seen
-                and not _is_secret_family(m.cwe)
-            ):
-                seen.add(_rule_name(m.rule_id))
-                merged.append(m)
     return merged
 
 

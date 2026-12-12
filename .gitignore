@@ -10,7 +10,21 @@ samples/**/node_modules/
 samples/corpus-*.jsonl
 !samples/corpus.jsonl
 !samples/corpus-php.jsonl
+!samples/corpus-sast-audit.jsonl
 
 *.patch
 
-tests/
+/tests/*
+!/tests/test_optimization_contracts.py
+!/tests/test_bench_missing_evidence.py
+!/tests/test_sast_triage.py
+!/tests/test_automation_metrics.py
+!/tests/test_queue_disposition.py
+!/tests/test_verdict_json.py
+!/tests/test_saved_workflow.py
+!/tests/test_effective_provenance.py
+!/tests/test_journal_resume.py
+!/tests/test_runtime_recovery.py
+!/tests/test_resume_order.py
+!/tests/test_interrupted_queue.py
+!/tests/test_deepseek_routing.py

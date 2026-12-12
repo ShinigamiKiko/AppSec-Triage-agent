@@ -50,6 +50,15 @@ def urlopen(request: urllib.request.Request, *, timeout: float, opener=None):
     """`urllib.request.urlopen` (or `opener.open`), routed through the cassette when one is set."""
     directory = os.environ.get(DIR_ENV)
     if not directory:
+        if snapshot := os.environ.get("APPSEC_HTTP_SNAPSHOT"):
+            try:
+                entry = json.loads((Path(snapshot) / f"{_key(request)}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                entry = None
+            if isinstance(entry, dict) and entry.get("url") == request.full_url:
+                if entry.get("status", 200) != 200:
+                    raise urllib.error.HTTPError(entry["url"], entry["status"], "snapshot", None, None)
+                return _Replayed(base64.b64decode(entry["body"]), entry["final_url"])
         with timing.measure("network"):
             if opener is not None:
                 return opener.open(request, timeout=timeout)

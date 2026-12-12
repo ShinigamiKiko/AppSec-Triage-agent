@@ -266,6 +266,65 @@ def _register(fn: _Function, offset: int, name: str, router: _Router, args: list
     )))
 
 
+def _fiber_middleware_targets(ref: _Ref, functions):
+    """Prove a handler reference or a callback in a known Fiber factory, not its name."""
+    invocation = scan.as_call(ref.func.file.text, ref.start, ref.end)
+    if invocation is None:
+        if handler := _resolve_handler(ref, functions):
+            yield handler
+        return
+    factory = _function_for(ref, invocation[0], functions)
+    if not factory or _qualified(factory.file, factory.result) not in {(module, "Handler") for module in _FIBER}:
+        return
+    file = factory.file
+    # Decline ambiguous or conditional factories. Only the direct return is evidence.
+    returns = list(re.finditer(r"(?m)^[ \t]*return[ \t]+", file.code[factory.body + 1:factory.end]))
+    direct = [m for m in returns if file.blocks.at(factory.body + 1 + m.end()) == factory.body]
+    if len(direct) != 1 or any(m.start() < direct[0].start() for m in returns):
+        return
+    start = factory.body + 1 + direct[0].end()
+    if file.code.startswith("func", start):
+        match = re.match(r"func[ \t]*\(", file.code[start:])
+        if not match:
+            return
+        close = scan.close_of(file.code, start + match.end() - 1)
+        if close < 0 or not (body := _BODY.match(file.code, close + 1, factory.end)):
+            return
+        end = scan.close_of(file.code, body.end() - 1)
+        if 0 <= end < factory.end:
+            yield factory, f"{factory.receiver}.{factory.name} callback".lstrip("."), start, end
+        return
+    match = re.match(r"([\w.]+)\s*\(", file.code[start:])
+    if not match or _qualified(file, match[1]) not in {
+        ("github.com/gofiber/keyauth/v2", "New"),
+        ("github.com/gofiber/fiber/v2/middleware/keyauth", "New"),
+    }:
+        return
+    close = scan.close_of(file.code, start + match.end() - 1)
+    if close < 0 or close >= factory.end:
+        return
+    args = scan.split_args(file.text, start + match.end() - 1, close)
+    if len(args) != 1:
+        return
+    a, b = args[0]
+    config = re.match(r"([\w.]+)\s*\{", file.code[a:b])
+    if not config or _qualified(file, config[1]) != (_qualified(file, match[1])[0], "Config"):
+        return
+    opening = a + config.end() - 1
+    end = scan.close_of(file.code, opening)
+    if end != b - 1:
+        return
+    for left, right in scan.split_args(file.text, opening, end):
+        match_field = re.match(r"Validator\s*:\s*", file.code[left:right])
+        if match_field:
+            callback = _Ref(factory, left + match_field.end(), right)
+            if handler := _resolve_handler(callback, functions):
+                target, name, first, last = handler
+                if name == "inline handler":
+                    name = f"{factory.receiver}.{factory.name} Validator".lstrip(".")
+                yield target, name, first, last
+
+
 def _serve(fn: _Function, offset: int, refs: list[_Ref], routers: dict[str, _Router], functions) -> None:
     if not refs:
         return
@@ -288,8 +347,24 @@ def _walk_function(fn: _Function, routers: dict[str, _Router], bound: dict[str, 
             routers[assignment] = _Router(package)
         elif router and router.library in _FIBER and member in {"Use", "Group"}:
             path = _value(fn.file, refs[0]) if refs else None
-            middleware = [scan.short(ref.text) for ref in _expanded(refs[1:] if path is not None else refs, bound)]
+            middleware_refs = _expanded(refs[1:] if path is not None else refs, bound)
+            middleware = [scan.short(ref.text) for ref in middleware_refs]
             prefix = router.prefix if path is None else scan.join_path(router.prefix, path)
+            # With no literal Use prefix, only proceed if the first
+            # argument was actually resolved as a handler, not a dynamic prefix.
+            first_handler = (member == "Use" and bool(middleware_refs)
+                             and bool(list(_fiber_middleware_targets(middleware_refs[0], functions))))
+            if path is not None or first_handler:
+                for ref in middleware_refs:
+                    for target, label, start, end in _fiber_middleware_targets(ref, functions):
+                        found.append((router, Route(
+                            file_path=scan.posix(target.file.path), class_name=None, method=label,
+                            line=target.file.lines.at(start), end_line=target.file.lines.at(end),
+                            path=prefix, http_methods="ANY", language="go",
+                            declared_by=f"Fiber {member} middleware",
+                            middleware=router.before(prefix),
+                            registration=f"{fn.file.relative}:{fn.file.lines.at(offset)}",
+                        )))
             if member == "Group" and assignment and path is not None:
                 routers[assignment] = _Router(router.library, prefix, [
                     *router.middleware, *((prefix, item) for item in middleware),

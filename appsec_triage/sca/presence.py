@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import ast
 import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
+import threading
 
 from .. import sourcetext
 from ..testpaths import is_test
@@ -18,8 +21,8 @@ log = logging.getLogger(__name__)
 _INTERNAL_SEGMENT = re.compile(r"(?:^|/)internal(?:/|$)")
 
 _SKIP_DIRS = {
-    ".git", "vendor", "node_modules", "venv", ".venv", "target", "build",
-    "dist", "__pycache__", ".idea", ".vscode", ".tox", ".mypy_cache",
+    ".git", "vendor", "node_modules", "venv", ".venv",
+    "__pycache__", ".idea", ".vscode", ".tox", ".mypy_cache",
 }
 
 
@@ -32,6 +35,38 @@ def _skip_path(path: Path) -> bool:
 
 _MAX_FILES = 8000
 _MAX_BYTES = 600_000
+_INDEX_LOCK = threading.RLock()
+
+
+@lru_cache(maxsize=2)
+def _project_index(root: Path, files: tuple[Path, ...]):
+    """Read project text once and index identifiers; cap retained source memory."""
+    texts, identifiers = {}, {}
+    size, complete = 0, True
+    for path in files:
+        try:
+            if path.stat().st_size > _MAX_BYTES or size >= 32 * 1024 * 1024:
+                complete = False
+                continue
+            raw = sourcetext.read(path, max_bytes=_MAX_BYTES)
+        except OSError:
+            raw = None
+        if raw is None:
+            complete = False
+            continue
+        size += len(raw.encode("utf-8"))
+        texts[path] = raw
+        for word in set(re.findall(r"[A-Za-z_$][\w$]*", raw.lower())):
+            identifiers.setdefault(word, set()).add(path)
+    return texts, identifiers, complete
+
+
+def reset_caches() -> None:
+    with _INDEX_LOCK:
+        _FILE_LISTS.clear()
+        _ALIASES.clear()
+        _project_index.cache_clear()
+        _bound_scans.cache_clear()
 
 _LINE_COMMENT = re.compile(r"(?://|#).*$")
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -54,6 +89,67 @@ def package_namespaces(ecosystem: str, package: str) -> list[str]:
     return [name]
 
 
+def python_import_names(root: Path, package: str) -> list[str]:
+    """Distribution names and Python imports have different namespaces."""
+    normalize = lambda value: re.sub(r"[-_.]+", "-", value).lower()
+    names: list[str] = []
+    for environment in (root / ".venv", root / "venv"):
+        metadata_dirs = [*environment.glob("lib/python*/site-packages/*.dist-info"),
+                         *environment.glob("Lib/site-packages/*.dist-info")]
+        for metadata in metadata_dirs:
+            try:
+                description = (metadata / "METADATA").read_text(encoding="utf-8")
+                name = re.search(r"^Name:\s*(.+)$", description, re.MULTILINE)
+                if name is None or normalize(name.group(1).strip()) != normalize(package):
+                    continue
+                for line in (metadata / "top_level.txt").read_text(encoding="utf-8").splitlines():
+                    if re.fullmatch(r"[A-Za-z_]\w*", line) and line not in names:
+                        names.append(line)
+            except OSError:
+                continue
+    known = {"pyyaml": "yaml", "pillow": "PIL", "beautifulsoup4": "bs4",
+             "scikit-learn": "sklearn", "python-dateutil": "dateutil"}
+    if not names and normalize(package) in known:
+        names.append(known[normalize(package)])
+    return names
+
+
+def _imports(text: str, ecosystem: str, names: list[str]) -> bool | None:
+    """A negative result requires readable, statically resolvable imports."""
+    key = ecosystem.lower()
+    if key in {"pypi", "python"}:
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+        imported: list[str] = []
+        dynamic = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.append(node.module)
+            elif isinstance(node, ast.Call) and (
+                isinstance(node.func, ast.Name) and node.func.id == "__import__"
+                or isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"
+            ):
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    imported.append(node.args[0].value)
+                else:
+                    dynamic = True
+        if any(value == name or value.startswith(name + ".") for value in imported for name in names):
+            return True
+        return None if dynamic else False
+    if key in {"npm", "node", "javascript"}:
+        imports = re.findall(r"(?:\bfrom\s*|\bimport\s*|\brequire\s*\(\s*|\bimport\s*\(\s*)['\"]([^'\"]+)['\"]", text)
+        if any(value == name or value.startswith(name + "/") for value in imports for name in names):
+            return True
+        if re.search(r"\b(?:require|import)\s*\(\s*[^\s'\"]", text):
+            return None
+        return False
+    return any(re.search(rf"(?<![\w\\]){re.escape(name)}(?![\w])", text, re.I) for name in names)
+
+
 def _first_file_matching(
     root: Path, ecosystem: str, patterns: list[re.Pattern[str]]
 ) -> tuple[Path | None, int] | None:
@@ -62,18 +158,19 @@ def _first_file_matching(
         suffixes = get_source_suffixes([root], for_ecosystem=ecosystem)
     except DetectionError:
         suffixes = DEFAULT_SOURCE_SUFFIXES
-    files, _ = _source_files(root, suffixes)
+    files, incomplete = _source_files(root, suffixes)
     if not files:
         return None
 
     for path in files:
         text = sourcetext.read(path, _MAX_BYTES)
         if text is None:
+            incomplete = True
             continue
         for index, pattern in enumerate(patterns):
             if pattern.search(text):
                 return path.relative_to(root), index
-    return None, -1
+    return None if incomplete else (None, -1)
 
 
 def installed_namespaces(root: Path | str, ecosystem: str, package: str) -> list[str]:
@@ -116,17 +213,20 @@ def installed_namespaces(root: Path | str, ecosystem: str, package: str) -> list
 def package_usage(root: Path | str, ecosystem: str, package: str) -> tuple[bool | None, str, bool]:
     """(used, detail, test_only): is this package named in first-party production code?"""
     names = package_namespaces(ecosystem, package)
+    if ecosystem.lower() in {"pypi", "python"}:
+        names = python_import_names(Path(root), package)
+        if not names:
+            return None, "соответствие distribution → import не установлено", False
     names += [n for n in installed_namespaces(root, ecosystem, package) if n not in names]
     if not names:
         return None, "имя пакета не разобрано", False
 
-    patterns = [re.compile(rf"(?<![\w\\]){re.escape(n)}(?![\w])", re.IGNORECASE) for n in names]
     root = Path(root)
     try:
         suffixes = get_source_suffixes([root], for_ecosystem=ecosystem)
     except DetectionError:
         suffixes = DEFAULT_SOURCE_SUFFIXES
-    files, _ = _source_files(root, suffixes)
+    files, incomplete = _source_files(root, suffixes)
     if not files:
         return None, "в проекте нет файлов на языке пакета", False
 
@@ -134,15 +234,20 @@ def package_usage(root: Path | str, ecosystem: str, package: str) -> tuple[bool 
     for path in files:
         text = sourcetext.read(path, _MAX_BYTES)
         if text is None:
+            incomplete = True
             continue
-        index = next((i for i, pattern in enumerate(patterns) if pattern.search(text)), None)
-        if index is None:
+        used = _imports(text, ecosystem, names)
+        if used is None:
+            incomplete = True
+        if not used:
             continue
         rel = path.relative_to(root).as_posix()
         if is_test(rel):
-            test_hit = test_hit or f"{names[index]} встречается в {rel}"
+            test_hit = test_hit or f"импорт {package} встречается в {rel}"
             continue
-        return True, f"{names[index]} встречается в {rel}", False
+        return True, f"импорт {package} встречается в {rel}", False
+    if incomplete:
+        return None, "INCOMPLETE: лимит, непрочитанный файл или динамический импорт; отсутствие не доказано", False
     if test_hit:
         return False, f"{test_hit} — только в тестовом коде", True
     return False, f"ни одно из имён ({', '.join(names)}) не встречается в коде проекта", False
@@ -165,7 +270,7 @@ def import_path_used(
     pattern = re.compile(rf"""["'](?:{alternation})(?:/[^"']*)?["']""")
     hit = _first_file_matching(Path(root), ecosystem, [pattern])
     if hit is None:
-        return None, "в проекте нет файлов на языке пакета"
+        return None, "поиск импортов неполон либо нет файлов на языке пакета"
     path, _ = hit
     if path is None:
         return False, f"ни один из путей ({', '.join(wanted)}) не импортируется в коде проекта"
@@ -214,7 +319,7 @@ class PresenceResult:
     @property
     def only_in_tests(self) -> bool:
         """Every call site is test code, so nothing an attacker can reach."""
-        return bool(self.hits) and all(hit.in_tests for hit in self.hits)
+        return not self.truncated and bool(self.hits) and all(hit.in_tests for hit in self.hits)
 
     @property
     def production_hits(self) -> list[Hit]:
@@ -317,7 +422,13 @@ def _source_files(root: Path, suffixes: set[str]) -> tuple[list[Path], bool]:
 
     files: list[Path] = []
     truncated = False
-    for parent, dirnames, filenames in os.walk(root):
+    def failed(error):
+        nonlocal truncated
+        truncated = True
+
+    for parent, dirnames, filenames in os.walk(root, onerror=failed):
+        if any((Path(parent) / d).is_symlink() for d in dirnames if d not in _SKIP_DIRS):
+            truncated = True
         dirnames[:] = [d for d in dirnames
                        if d.lower() not in _SKIP_DIRS and not d.lower().startswith("appsec-out")]
         for name in filenames:
@@ -325,7 +436,11 @@ def _source_files(root: Path, suffixes: set[str]) -> tuple[list[Path], bool]:
                 truncated = True
                 break
             if Path(name).suffix.lower() in suffixes:
-                files.append(Path(parent) / name)
+                path = Path(parent) / name
+                if path.is_symlink():
+                    truncated = True
+                    continue
+                files.append(path)
         if truncated:
             break
 
@@ -414,12 +529,13 @@ def find_symbol(
     calls: list[Hit] = []
     unbound: list[Hit] = []
     refs: list[Hit] = []
-    for path in files:
-        try:
-            if path.stat().st_size > _MAX_BYTES:
-                continue
-            raw = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+    with _INDEX_LOCK:
+        texts, identifiers, complete = _project_index(root, tuple(files))
+    truncated = truncated or not complete
+    candidates = (identifiers.get(function.lower(), set()) | identifiers.get(klass.lower(), set())
+                  if function or klass else set(texts))
+    for path, raw in texts.items():
+        if path not in candidates and not (tail and str(path.relative_to(root)).lower().endswith(tail)):
             continue
 
         rel = str(path.relative_to(root))
@@ -490,6 +606,20 @@ def _aliases_for(root: Path) -> dict[str, list[str]]:
     return _ALIASES[key]
 
 
+@lru_cache(maxsize=4)
+def _bound_scans(root: Path, files: tuple[Path, ...], ecosystem: str, package: str):
+    from . import lang as lang_mod
+
+    rules = lang_mod.rules_for_ecosystem(ecosystem)
+    texts, _, complete = _project_index(root, files)
+    namespaces = package_namespaces(ecosystem, package)
+    namespaces += [n for n in installed_namespaces(root, ecosystem, package) if n not in namespaces]
+    scans = [lang_mod.FileScan(path.relative_to(root).as_posix(), rules.strip_comments(raw), rules)
+             for path, raw in texts.items() if lang_mod.rules_for_path(path) is rules]
+    lang_mod.bind_project(scans, package, namespaces=namespaces, aliases=_aliases_for(root))
+    return scans, complete
+
+
 def _find_with_rules(root: Path, files: list[Path], truncated: bool, rules, label: str, *,
                      function: str, klass: str, package: str, ecosystem: str, file_hint: str,
                      max_hits: int) -> PresenceResult:
@@ -502,22 +632,9 @@ def _find_with_rules(root: Path, files: list[Path], truncated: bool, rules, labe
     """
     import re as _re
 
-    from . import lang as lang_mod
-
-    namespaces = package_namespaces(ecosystem, package)
-    namespaces += [n for n in installed_namespaces(root, ecosystem, package) if n not in namespaces]
-    scans: list[lang_mod.FileScan] = []
-    for path in files:
-        if lang_mod.rules_for_path(path) is not rules:
-            continue
-        try:
-            if path.stat().st_size > _MAX_BYTES:
-                continue
-            raw = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        scans.append(lang_mod.FileScan(path.relative_to(root).as_posix(), rules.strip_comments(raw), rules))
-    lang_mod.bind_project(scans, package, namespaces=namespaces, aliases=_aliases_for(root))
+    with _INDEX_LOCK:
+        scans, complete = _bound_scans(root, tuple(files), ecosystem, package)
+    truncated = truncated or not complete
 
     constructor = bool(klass) and (not function or function == klass or function.lower() in _CONSTRUCTORS)
     tail = file_hint.lstrip("./").lower() if file_hint else ""
@@ -558,6 +675,7 @@ def _find_with_rules(root: Path, files: list[Path], truncated: bool, rules, labe
             for number in scan.bindings.import_lines:
                 refs.append(Hit(scan.rel, number, f"импорт {klass}", in_tests))
         if len(bound) >= max_hits:
+            truncated = True
             break
 
     def unique(hits: list[Hit]) -> list[Hit]:

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 
-from .models import EvidencePackage, Finding, Verdict, VerdictLabel
+from .models import EvidencePackage, EvidenceQuote, Finding, Verdict, VerdictLabel
 
 
 @dataclass(slots=True)
@@ -26,6 +27,50 @@ DATAFLOW_CLEARABLE_SIGNALS = {"sql_value_interpolated"}
 _BASE = 0.5
 
 
+def has_independent_citations(grounded: list[EvidenceQuote], pkg: EvidencePackage) -> bool:
+    """Two citations must supply separate evidence, even when submitted in different formats."""
+    for left, right in combinations(grounded, 2):
+        if (left.block_id and left.block_id == right.block_id
+                and left.start_line is not None and left.end_line is not None
+                and right.start_line is not None and right.end_line is not None
+                and left.start_line <= right.end_line and right.start_line <= left.end_line):
+            continue
+        first = " ".join(left.quote.split())
+        second = " ".join(right.quote.split())
+        if first not in second and second not in first:
+            return True
+        # A definition or caller located by the resolver supplies information
+        # independent of the call site, even when it also quotes that line.
+        if first != second and (
+            (left.quote in pkg.symbol_context and right.quote in (pkg.code_context or ""))
+            or (right.quote in pkg.symbol_context and left.quote in (pkg.code_context or ""))
+        ):
+            return True
+    return False
+
+
+def cites_codeql_sink(verdict: Verdict, pkg: EvidencePackage) -> bool:
+    """A scanner-bound location is useful only when the verdict cites that exact operation."""
+    return bool(pkg.codeql_sink_code and any(
+        entry.grounded and pkg.codeql_sink_code in entry.quote for entry in verdict.evidence
+    ))
+
+
+def _routed_codeql_flow(verdict: Verdict, pkg: EvidencePackage, finding: Finding) -> bool:
+    """Independent code evidence, not a model score or a nearby file reference."""
+    if (finding.cwe != "CWE-117" or not finding.code_context.file_path.lower().endswith(".go")
+            or not pkg.repository_code_collected or not cites_codeql_sink(verdict, pkg)):
+        return False
+    if not any(signal.name == "http_entrypoint_method" for signal in pkg.heuristic_signals):
+        return False
+    grounded = [quote for quote in verdict.evidence if quote.grounded]
+    if not has_independent_citations(grounded, pkg):
+        return False
+    endpoints = [step for step in verdict.dataflow if step.grounded and step.tainted and step.code]
+    return (any(step.role == "source" for step in endpoints)
+            and any(step.role == "sink" and pkg.codeql_sink_code in step.code for step in endpoints))
+
+
 def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, overrides: list[str]) -> Calibration:
     score = _BASE
     reasons: list[str] = []
@@ -33,7 +78,7 @@ def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, override
     grounded = [e for e in verdict.evidence if e.grounded]
     ungrounded = [e for e in verdict.evidence if not e.grounded]
     if grounded:
-        score += 0.15 if len(grounded) >= 2 else 0.08
+        score += 0.15 if has_independent_citations(grounded, pkg) else 0.08
         reasons.append(f"{len(grounded)} quoted line(s) verified verbatim against the input")
     else:
         score -= 0.15
@@ -49,6 +94,9 @@ def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, override
         elif pkg.trace:
             score += 0.05
             reasons.append("the scanner supplied a source-to-sink trace")
+        if _routed_codeql_flow(verdict, pkg, finding):
+            score += 0.1
+            reasons.append("the registered Go handler and positioned CodeQL sink match the evidenced log flow")
     elif verdict.verdict is VerdictLabel.false_positive:
         specific = bool(verdict.vulnerable_symbol) or any(
             step.grounded and str(getattr(step.role, "value", step.role)) in {"sink", "sanitizer"}
@@ -57,15 +105,14 @@ def calibrate(verdict: Verdict, pkg: EvidencePackage, finding: Finding, override
         if specific:
             score += 0.2
             reasons.append("the closure identifies an exact sink, route or sanitizer")
-        resolver = bool(pkg.symbol_context) or any(
-            fact.startswith(("lsp_find", "lsp_definition", "lsp_references", "lsp_callers"))
-            for fact in pkg.code_facts
-        )
-        if resolver:
+        if pkg.has_resolved_symbol:
             score += 0.1
             reasons.append("LSP or framework resolver confirmed the path")
+        elif cites_codeql_sink(verdict, pkg):
+            score += 0.1
+            reasons.append("the cited sink matches the positioned CodeQL path and its source text")
 
-    if finding.corroborated_by:
+    if finding.dependency and finding.corroborated_by:
         score += 0.1
         reasons.append(f"corroborated by {', '.join(finding.corroborated_by)}")
 

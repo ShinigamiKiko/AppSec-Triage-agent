@@ -196,7 +196,8 @@ def evaluate(finding: Finding, cfg: HeuristicsConfig) -> HeuristicResult:
         signals.append(
             HeuristicSignal(name="uuid_literal", detail=m.group(0), direction="toward_fp", weight=0.4)
         )
-    if m := HEX_ID_RE.search(haystack):
+    # An identifier name does not constrain the bytes written to a log.
+    if finding.cwe not in {"CWE-117", "117"} and (m := HEX_ID_RE.search(haystack)):
         signals.append(
             HeuristicSignal(name="correlation_identifier", detail=m.group(0), direction="toward_fp", weight=0.3)
         )
@@ -327,8 +328,8 @@ def evaluate(finding: Finding, cfg: HeuristicsConfig) -> HeuristicResult:
             HeuristicSignal(
                 name="corroborated_by_another_scanner",
                 detail=f"also reported by {', '.join(finding.corroborated_by)} at the same location",
-                direction="toward_confirmed",
-                weight=0.5,
+                direction="toward_confirmed" if finding.dependency else "neutral",
+                weight=0.5 if finding.dependency else 0.0,
             )
         )
 

@@ -13,10 +13,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import resources, timing
+
 log = logging.getLogger(__name__)
 
-_THREADS = os.environ.get("APPSEC_CODEQL_THREADS", "0")
-_RAM_MB = os.environ.get("APPSEC_CODEQL_RAM_MB", "6000")
 
 
 _MODEL_PACKS = {"go": "appsec-triage/go-models"}
@@ -54,7 +54,7 @@ def model_flags(language: str, extra: list[str] | tuple[str, ...] = (), ours: bo
 
 def query_flags(language: str = "") -> list[str]:
     """What an evaluating command may use, and the models its language needs."""
-    return [f"--threads={_THREADS}", f"--ram={_RAM_MB}", *model_flags(language)]
+    return [*resources.codeql_flags(), *model_flags(language)]
 
 
 _DATABASE_LOCKS: dict[str, threading.Lock] = {}
@@ -78,6 +78,16 @@ def database_lock(database: str | Path) -> threading.Lock:
 
 
 def _execute(argv: list[str], **kwargs):
+    started = time.monotonic()
+    try:
+        return _execute_command(argv, **kwargs)
+    finally:
+        seconds = time.monotonic() - started
+        timing.event(codeql_launches=1, codeql_seconds=seconds)
+        log.info("CodeQL %s completed in %.3fs", " ".join(argv[1:3]), seconds)
+
+
+def _execute_command(argv: list[str], **kwargs):
     """Through the long-lived cli-server when it can answer, else a process of its own."""
     from .codeql_runner import via_server
 

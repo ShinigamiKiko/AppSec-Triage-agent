@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,12 +32,23 @@ def probe_all() -> dict[str, Availability]:
 
 
 def scan_all(target: Path, scanners: list[str], out_dir: Path, on_start=None) -> list[ScanResult]:
-    results: list[ScanResult] = []
-    for name in scanners:
-        if on_start:
-            on_start(name)
-        results.append(build_scanner(name).scan(target, out_dir))
-    return results
+    # One light scanner overlaps a heavy build; Psalm and CodeQL share the heavy lane.
+    results: dict[str, ScanResult] = {}
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="light-scanner") as pool:
+        pending = {}
+        for name in scanners:
+            if name == "opengrep":
+                if on_start:
+                    on_start(name)
+                pending[name] = pool.submit(build_scanner(name).scan, target, out_dir)
+        for name in scanners:
+            if name in pending:
+                continue
+            if on_start:
+                on_start(name)
+            results[name] = build_scanner(name).scan(target, out_dir)
+        results.update({name: future.result() for name, future in pending.items()})
+    return [results[name] for name in scanners]
 
 
 def write_manifest(target: Path, results: list[ScanResult], out_dir: Path) -> Path:

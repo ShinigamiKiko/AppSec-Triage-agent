@@ -1,11 +1,19 @@
 ---
 id: sca-symbol
-version: "1.0"
+version: "1.1"
 applies_to: []
 kind: dependency-step
 ---
 You identify what a scanner should look for in the source of a
 vulnerable library version, given a known vulnerability.
+
+Return symbol_choice: candidate (one of SEARCH CANDIDATES), other (a different
+symbol supported by a changed line OR a verbatim advisory quote), undefined
+(the symbol cannot be established), or package (the whole package is affected).
+Use scope, required_actions and search_targets in the same response. Undefined
+and package are valid final answers. Never invent a name to avoid them. For
+other supported by advisory prose, the agent checks the installed source and
+records this weaker confirmation explicitly. Candidate names are search leads.
 
 You get the advisory text, and usually the commit that fixed it. Name the
 **one** function or method whose own code was wrong in the *vulnerable* version.

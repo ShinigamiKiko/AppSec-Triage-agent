@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from . import review
+from .automation import automation_group, decision_status
 from .config import TriageQueueConfig
 from .consequence import CWE_WEIGHT as _CWE_WEIGHT
 from .consequence import DEFAULT_WEIGHT as _DEFAULT_CWE_WEIGHT
 from .models import Finding, TriageRecord, VerdictLabel
+from .review_policy import DEFAULT_MANUAL_REVIEW_CWES, selected
 
 _SEVERITY_WEIGHT = {"critical": 12, "high": 9, "medium": 5, "low": 2, "info": 0, "unknown": 4}
 
@@ -42,10 +45,26 @@ class QueueItem:
     def cluster_size(self) -> int:
         return 1 + len(self.cluster)
 
+    @property
+    def action(self) -> str:
+        if self.record.verdict.verdict is VerdictLabel.confirmed and decision_status(self.record) == "automatic":
+            return "remediate"
+        return "review"
 
     def as_dict(self) -> dict:
+        sca = self.record.sca
         return {
             "finding_id": self.record.finding_id,
+            "finding_ids": [self.record.finding_id, *(r.finding_id for r in self.cluster)],
+            "group": automation_group(self.record.kind, self.record.cwe),
+            "action": self.action,
+            "decision_status": decision_status(self.record),
+            "review": review.build(self.record).as_dict() if self.action == "review" else None,
+            "recommendation": self.record.recommendation,
+            "package": sca.package if sca else None,
+            "installed_version": sca.installed_version if sca else None,
+            "fixed_in": sca.fixed_in if sca else None,
+            "start_line": self.record.start_line,
             "score": self.score,
             "deferred": self.deferred,
             "exempt_from_budget": self.exempt,
@@ -76,16 +95,24 @@ def _framework_sink(record: TriageRecord) -> str:
 
 
 def cluster_key(record: TriageRecord, finding: Finding | None = None) -> tuple:
-    """Same rule + framework sink + code shape = one decision."""
-    if finding is not None and finding.dependency is not None:
-        return ("dependency", finding.dependency.package, record.verdict.verdict.value)
+    """Keep distinct workflow states and dependency versions in separate tasks."""
+    rule_id = record.rule_id or (finding.rule_id if finding else None)
+    common = (record.kind, decision_status(record), rule_id, record.cwe, record.verdict.verdict.value,
+              (record.verdict.blocking_question or "").strip(), tuple(record.verdict.missing_information))
+    if record.kind == "dependency":
+        dep = (finding.dependency if finding else None) or record.sca
+        if not dep or not dep.package or not dep.installed_version or not rule_id:
+            return (*common, record.finding_id)
+        return (*common, dep.package, dep.installed_version, record.file_path)
 
     snippet = (finding.code_context.snippet if finding else None) or ""
     shape = snippet
     for pattern, repl in _NORMALIZE:
         shape = pattern.sub(repl, shape)
-    rule_id = record.rule_id or (finding.rule_id if finding else None)
-    return (rule_id, record.cwe, record.verdict.verdict.value, _framework_sink(record), shape[:120])
+    framework = _framework_sink(record)
+    if not shape and not framework:
+        return (*common, record.finding_id)
+    return (*common, framework, shape)
 
 
 def score(record: TriageRecord, finding: Finding | None = None) -> tuple[int, list[str]]:
@@ -152,6 +179,10 @@ def score(record: TriageRecord, finding: Finding | None = None) -> tuple[int, li
 
 def is_exempt(record: TriageRecord) -> bool:
     """Never deferred by the budget, however tight it is."""
+    if any(o.startswith("manual_review_required:") for o in record.overrides):
+        return True
+    if selected(record.cwe, DEFAULT_MANUAL_REVIEW_CWES):
+        return True
     if any(sig in o for o in record.overrides for sig in _ALWAYS_REVIEW_SIGNALS):
         return True
     return bool(any(o.startswith(kind) for o in record.overrides for kind in _ALWAYS_REVIEW_OVERRIDES))
@@ -163,6 +194,8 @@ class Queue:
     total_findings: int
     budget_pct: float
     overflowed: bool = False
+    auto_closed: int = 0
+    excluded: int = 0
 
     @property
     def to_review(self) -> list[QueueItem]:
@@ -174,8 +207,8 @@ class Queue:
 
     @property
     def manual_findings(self) -> int:
-        """Findings behind the review items — the number that matters to a human."""
-        return sum(i.cluster_size for i in self.to_review)
+        """Active findings that still require a decision."""
+        return sum(i.cluster_size for i in self.to_decide)
 
     @property
     def manual_pct(self) -> float:
@@ -184,27 +217,34 @@ class Queue:
     @property
     def to_decide(self) -> list[QueueItem]:
         """Items where a human still has to work something out."""
-        return [i for i in self.to_review if i.record.verdict.verdict is not VerdictLabel.confirmed
-                or i.record.verdict.requires_human_review]
+        return [i for i in self.to_review if i.action == "review"]
 
     @property
     def to_do(self) -> list[QueueItem]:
-        """Confirmed with the remediation already named — work, not judgement."""
-        return [i for i in self.to_review if i not in self.to_decide]
+        """Confirmed findings ready for remediation."""
+        return [i for i in self.to_review if i.action == "remediate"]
 
     def summary(self) -> dict:
         return {
             "total_findings": self.total_findings,
+            "excluded": self.excluded,
+            "auto_closed": self.auto_closed,
             "review_items": len(self.to_review),
             "items_needing_a_decision": len(self.to_decide),
             "items_needing_an_action": len(self.to_do),
-            "findings_behind_review_items": self.manual_findings,
+            "findings_behind_review_items": sum(i.cluster_size for i in self.to_review),
+            "findings_needing_a_decision": self.manual_findings,
+            "findings_needing_an_action": sum(i.cluster_size for i in self.to_do),
             "manual_share_pct": self.manual_pct,
             "budget_pct": self.budget_pct,
             "budget_overflowed": self.overflowed,
             "deferred_items": len(self.deferred),
+            "deferred_findings": sum(i.cluster_size for i in self.deferred),
             "clusters_collapsed": sum(i.cluster_size - 1 for i in self.items),
         }
+
+    def as_dict(self, **metadata) -> dict:
+        return {"summary": {**self.summary(), **metadata}, "queue": [item.as_dict() for item in self.items]}
 
 
 def build(
@@ -214,11 +254,19 @@ def build(
 ) -> Queue:
     findings = findings or {}
 
-    live = [r for r in records if r.decided_by != "scope"]
-
+    excluded = auto_closed = 0
     groups: dict[tuple, list[TriageRecord]] = {}
-    for record in live:
-        key = cluster_key(record, findings.get(record.finding_id)) if cfg.cluster else (record.finding_id,)
+    for index, record in enumerate(records):
+        status = decision_status(record)
+        if status == "excluded":
+            excluded += 1
+            continue
+        if status == "automatic" and record.verdict.verdict is VerdictLabel.false_positive:
+            auto_closed += 1
+            continue
+        # A representative may never stand in for a mandatory individual review.
+        groupable = cfg.cluster and not is_exempt(record)
+        key = cluster_key(record, findings.get(record.finding_id)) if groupable else (index,)
         groups.setdefault(key, []).append(record)
 
     items: list[QueueItem] = []
@@ -243,14 +291,14 @@ def build(
 
     items.sort(key=lambda i: (-i.score, i.record.file_path))
 
-    allowed = max(1, round(len(live) * cfg.review_budget_pct / 100)) if live else 0
-    spent = 0
-    exempt_spend = 0
+    in_scope = len(records) - excluded
+    allowed = max(1, round(in_scope * cfg.review_budget_pct / 100)) if in_scope and cfg.review_budget_pct > 0 else 0
+    # Reserve mandatory slots before allocating any budget to optional reviews.
+    exempt_spend = sum(i.cluster_size for i in items if i.exempt and i.action == "review")
+    spent = exempt_spend
 
     for item in items:
-        if item.exempt:
-            spent += item.cluster_size
-            exempt_spend += item.cluster_size
+        if item.exempt or item.action == "remediate":
             continue
         if item.score < cfg.min_score:
             item.deferred = True
@@ -262,7 +310,9 @@ def build(
 
     return Queue(
         items=items,
-        total_findings=len(live),
+        total_findings=in_scope,
+        excluded=excluded,
+        auto_closed=auto_closed,
         budget_pct=cfg.review_budget_pct,
         overflowed=exempt_spend > allowed,
     )

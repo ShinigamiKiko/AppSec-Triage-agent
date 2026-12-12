@@ -355,6 +355,12 @@ def locate(root: Path | str, ecosystem: str | None, name: str,
     return None
 
 
+class PackageSource(dict):
+    """A bounded source snapshot whose omissions cannot prove absence."""
+
+    complete = True
+
+
 def package_source(
     ecosystem: str | None, name: str, version: str = "", root: Path | str | None = None
 ) -> dict[str, str]:
@@ -366,18 +372,26 @@ def package_source(
         log.debug("%s %s is not installed under %s", ecosystem, name, root)
         return {}
 
-    files: dict[str, str] = {}
+    files = PackageSource()
+    size = 0
     for path in directory.rglob("*"):
         if len(files) >= _MAX_FILES:
+            files.complete = False
             log.debug("stopped reading %s at %d files", directory, _MAX_FILES)
             break
         if not path.is_file() or not _interesting(path.relative_to(directory)):
             continue
         try:
             if path.stat().st_size > _MAX_BYTES:
+                files.complete = False
                 continue
-            files[str(path.relative_to(directory))] = path.read_text(
-                encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8", errors="replace")
+            size += len(text.encode("utf-8"))
+            if size > 16 * 1024 * 1024:
+                files.complete = False
+                break
+            files[str(path.relative_to(directory))] = text
         except OSError:
+            files.complete = False
             continue
     return files

@@ -8,6 +8,7 @@ import re
 import threading
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,11 +29,15 @@ _ADVISORY_BUDGET = 4096
 
 SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "required": ["vulnerable_function", "vulnerable_class", "vulnerable_file",
+    "required": ["symbol_choice", "scope", "required_actions", "search_targets", "vulnerable_function", "vulnerable_class", "vulnerable_file",
                  "what_changed", "evidence", "why", "flaw_ru", "precondition",
                  "precondition_quote", "precondition_tokens",
                  "precondition_where", "precondition_decidable"],
     "properties": {
+        "symbol_choice": {"type": "string", "enum": ["candidate", "other", "undefined", "package"]},
+        "scope": {"type": "string", "enum": ["function", "file", "package", "configuration", "action", "unknown"]},
+        "required_actions": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+        "search_targets": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
         "vulnerable_function": {"type": "string"},
         "vulnerable_class": {"type": "string"},
         "vulnerable_file": {"type": "string"},
@@ -80,6 +85,10 @@ class VulnerableSymbol:
         if self.listed_in_advisory:
             listed = ", ".join(f"{k}.{f}" if k else f for f, k in self.candidates[:6])
             return f"перечислено в advisory как уязвимые символы: {listed}"
+        if self.confirmation_level == "advisory_quote":
+            return ("символ назван в проверенной цитате advisory; "
+                    + ("объявление есть в установленном пакете" if self.declared_in_installed else
+                       "объявление в установленном пакете не подтверждено"))
         if self.named_by_model:
             listed = ", ".join(f for f, _ in self.candidates[:6])
             return (f"публичные точки входа названы моделью (ничем не подтверждены, "
@@ -110,6 +119,7 @@ class VulnerableSymbol:
     required_actions: tuple[str, ...] = field(default_factory=tuple)
     search_targets: tuple[str, ...] = field(default_factory=tuple)
     source_stage: str = ""
+    confirmation_level: str = "unverified"
 
     @property
     def usable(self) -> bool:
@@ -156,11 +166,16 @@ def _source_only(diff: str) -> str:
         files.append("\n".join(current))
 
     out = ""
+    omitted = False
     for chunk in files:
-        if len(out) + len(chunk) > _MAX_DIFF:
-            break
-        out += chunk + "\n"
-    return out
+        header, *hunks = re.split(r"(?=^@@ )", chunk, flags=re.MULTILINE)
+        for hunk in hunks or [""]:
+            part = header + hunk + "\n"
+            if len(out) + len(part) > _MAX_DIFF:
+                omitted = True
+                continue
+            out += part
+    return out + ("\nINCOMPLETE DIFF: additional hunks omitted.\n" if omitted else "")
 
 
 def fix_diff(advisory: Advisory) -> tuple[str, str]:
@@ -285,6 +300,9 @@ def _keep_what_the_package_declares(symbol: "VulnerableSymbol", installed: dict[
     nowhere and could neither close nor confirm. A name in another form (`_unpad` of
     phpseclib 2 for `unpad` of phpseclib 3) is taken in the form installed.
     """
+    if not getattr(installed, "complete", True):
+        symbol.declared_in_installed = None
+        return
     dropped: list[str] = []
     foreign = False
     if symbol.klass and (not _PHP_CLASS.match(symbol.klass) or not _class_declared(symbol.klass, installed)):
@@ -502,15 +520,22 @@ def listed_symbols(advisory: Advisory) -> VulnerableSymbol | None:
     candidates: list[tuple[str, str]] = []
     foreign = 0
     for entry in advisory.symbols:
-        cut = entry.find(".", entry.rfind("/") + 1)
-        path, name = (entry[:cut], entry[cut + 1:]) if cut > 0 else ("", entry)
+        go = (advisory.ecosystem or "").lower() in {"go", "golang"}
+        if not go and prefix and entry.startswith(prefix + "."):
+            path, name = prefix, entry[len(prefix) + 1:]
+        elif not go and "/" not in entry:
+            path, name = prefix, entry
+        else:
+            cut = entry.find(".", entry.rfind("/") + 1)
+            path, name = (entry[:cut], entry[cut + 1:]) if cut > 0 else ("", entry)
         if prefix and not (path == prefix or path.startswith(prefix + "/")):
             foreign += 1
             continue
         klass, _, function = name.rpartition(".")
-        if not function or not function[0].isupper():
+        if not function or ((advisory.ecosystem or "").lower() in {"go", "golang"}
+                            and not function[0].isupper()):
             continue
-        if klass and not klass[0].isupper():
+        if klass and (advisory.ecosystem or "").lower() in {"go", "golang"} and not klass[0].isupper():
             klass = ""
         pair = (function, klass)
         if pair not in candidates:
@@ -525,7 +550,7 @@ def listed_symbols(advisory: Advisory) -> VulnerableSymbol | None:
     symbol = VulnerableSymbol(
         advisory_id=advisory.advisory_id, package=advisory.package,
         aliases=tuple(advisory.aliases), function=function, klass=klass,
-        candidates=tuple(candidates), listed_in_advisory=True, grounded_in_fix=True,
+        candidates=tuple(candidates), listed_in_advisory=True, confirmation_level="advisory_list",
         package_paths=tuple(advisory.import_paths),
         evidence=f"ecosystem_specific.imports: {', '.join(advisory.symbols[:8])}"[:300],
         source_stage="osv",
@@ -543,21 +568,26 @@ class SymbolResolver:
     def __init__(self, client, *, roots: list[Path] | None = None) -> None:
         self._client = client
         self._roots = [Path(r) for r in (roots or [])]
-        self._sources: dict[tuple[str, str, str], dict[str, str]] = {}
+        self._sources: OrderedDict[tuple[str, str, str], dict[str, str]] = OrderedDict()
+        self._source_lock = threading.RLock()
 
     def _source_for(self, ecosystem: str, package: str, version: str = "") -> dict[str, str]:
         """The installed package, read once per run; a miss is remembered too."""
         key = (ecosystem.lower(), package.lower(), version)
-        cached = self._sources.get(key)
-        if cached is not None:
-            return cached
-        for root in self._roots:
-            files = registries.package_source(ecosystem, package, version, root)
-            if files:
-                self._sources[key] = files
-                return files
-        self._sources[key] = {}
-        return {}
+        with self._source_lock:
+            cached = self._sources.get(key)
+            if cached is not None:
+                self._sources.move_to_end(key)
+                return cached
+            files = {}
+            for root in self._roots:
+                files = registries.package_source(ecosystem, package, version, root)
+                if files:
+                    break
+            self._sources[key] = files
+            while len(self._sources) > 4:
+                self._sources.popitem(last=False)
+            return files
 
 
     def _ask(self, user: str) -> dict:
@@ -775,12 +805,33 @@ class SymbolResolver:
 
         answer = self._ask(user)
         name = self._name(answer)
+        choice = answer.get("symbol_choice")
+        if choice not in {"candidate", "other", "undefined", "package"}:
+            base.note = "INCOMPLETE: invalid symbol-choice protocol"
+            base.steps = 1
+            return base
+        base.scope = str(answer.get("scope") or ("package" if choice == "package" else "unknown"))
+        base.required_actions = tuple(str(a) for a in answer.get("required_actions", []) if isinstance(a, str))[:6]
+        base.search_targets = tuple(str(a) for a in answer.get("search_targets", []) if isinstance(a, str))[:12]
+        if choice in {"undefined", "package"}:
+            base.note = str(answer.get("why") or "символ не определён")[:300]
+            base.steps = 1
+            base.evidence = str(answer.get("evidence") or "")[:300]
+            # Keep conditions/file context, but never ask the same naming question again.
+            name = ""
+        if choice == "candidate" and name not in diff_names:
+            base.note = "INCOMPLETE: selected symbol is not among supplied candidates"
+            base.steps = 1
+            return base
         steps = 1
 
         grounded = _in_text(name, diff) or _in_text(name, advisory.text)
         changed = _quotes_a_changed_line(answer.get("evidence"), diff)
+        advisory_quote = (_in_text(name, advisory.text)
+                          and _in_text(name, answer.get("evidence") or "")
+                          and _quotes_the_advisory(answer.get("evidence"), advisory.text))
 
-        if name and diff and not (grounded and changed):
+        if choice == "other" and name and not ((grounded and changed) or advisory_quote):
             steps = 2
             problem = ("appears neither in the fix nor in the advisory text"
                        if not grounded else
@@ -792,8 +843,18 @@ class SymbolResolver:
                 "context is the one that was bypassed, not the one that was wrong. "
                 "Name that function, or return an empty `vulnerable_function`.")
             name = self._name(answer)
+            choice = answer.get("symbol_choice")
+            if choice not in {"candidate", "other", "undefined", "package"}:
+                base.note = "INCOMPLETE: invalid symbol-choice correction"
+                base.steps = 2
+                return base
+            if choice in {"undefined", "package"} or (choice == "candidate" and name not in diff_names):
+                name = ""
             grounded = _in_text(name, diff) or _in_text(name, advisory.text)
             changed = _quotes_a_changed_line(answer.get("evidence"), diff)
+            advisory_quote = (_in_text(name, advisory.text)
+                              and _in_text(name, answer.get("evidence") or "")
+                          and _quotes_the_advisory(answer.get("evidence"), advisory.text))
 
         if name and _LOOKS_LIKE_A_FILE.search(name):
             answer["vulnerable_file"] = answer.get("vulnerable_file") or name
@@ -803,6 +864,9 @@ class SymbolResolver:
         path = (answer.get("vulnerable_file") or "").strip()
 
         base.function = name
+        base.scope = str(answer.get("scope") or ("package" if choice == "package" else "unknown"))
+        base.required_actions = tuple(a for a in answer.get("required_actions", []) if isinstance(a, str))[:6]
+        base.search_targets = tuple(a for a in answer.get("search_targets", []) if isinstance(a, str))[:12]
         base.klass = klass
         base.file = path
         base.evidence = (answer.get("evidence") or "")[:300]
@@ -814,10 +878,16 @@ class SymbolResolver:
         if name and registries.supported(advisory.ecosystem):
             installed = self._source_for(advisory.ecosystem, advisory.package, version)
         declared = _declaration_state(name, installed) if installed else None
+        if declared is False and not getattr(installed, "complete", True):
+            declared = None
         existed = _existed_before_fix(name, diff)
 
         base.steps = steps
-        base.grounded_in_fix = bool(name) and grounded
+        base.grounded_in_fix = bool(name) and _in_text(name, diff) and changed
+        base.confirmation_level = ("fix_changed_line" if base.grounded_in_fix else
+                                   "advisory_quote" if advisory_quote else "candidate")
+        if advisory_quote and not base.grounded_in_fix:
+            base.source_stage = "advisory"
         base.what_changed = (answer.get("what_changed") or "").strip()[:300]
         base.flaw_ru = (answer.get("flaw_ru") or "").strip()[:600]
         base.quotes_a_changed_line = bool(name) and changed
@@ -860,7 +930,7 @@ class SymbolResolver:
                          "тексте advisory — имя не подтверждено, поиск по нему не ведётся")
             base.function = ""
             base.klass = ""
-        elif name and diff and not changed:
+        elif name and choice == "other" and not changed and not advisory_quote:
             base.note = (f"цитата по {name} взята из строки, которую фикс не менял — "
                          "похоже на обойдённый валидатор, а не на уязвимую функцию")
             base.function = ""
@@ -880,17 +950,16 @@ class SymbolResolver:
             base.note = base.strength
 
         if not name and path and _NOT_SHIPPED.search(path):
-            base.not_distributed = True
-            base.note = f"{path} — путь, который менеджер пакетов не устанавливает"
+            base.note = f"назначение {path} нужно проверить по сборке и установленному пакету"
         if not name and not path:
             base.note = base.note or (answer.get("why") or "")[:200]
 
-        if not base.function and not base.not_distributed:
+        if not base.function and not base.not_distributed and not answer.get("symbol_choice"):
             context = self._context_resort(advisory, version, diff, diff_url)
             if context is not None and (context.function or context.file or context.scope != "unknown"):
                 return _carry_context(base, context)
 
-        if not base.function and not base.not_distributed:
+        if not base.function and not base.not_distributed and not answer.get("symbol_choice"):
             names = list(advisory.named_symbols)
             for candidate in diff_names:
                 if candidate not in names:
@@ -899,7 +968,7 @@ class SymbolResolver:
             if named is not None:
                 return _carry_context(base, named)
 
-        if not base.function and not base.not_distributed:
+        if not base.function and not base.not_distributed and not answer.get("symbol_choice"):
             guessed = self._last_resort(advisory, version)
             if guessed is not None:
                 return _carry_context(base, guessed)

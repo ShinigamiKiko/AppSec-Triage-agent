@@ -10,29 +10,20 @@ from pathlib import Path
 from ..config import PipelineConfig, load_provider_config
 from ..context.source import SourceResolver
 from ..ingest import native
+from ..llm.base import BaseHTTPClient
 from ..llm.factory import build_client
-from ..lsp.service import LSPService, required_languages as lsp_required_languages
+from ..lsp.service import LSPService
+from ..lsp.service import required_languages as lsp_required_languages
 from ..pipeline import TriagePipeline
 from ..report import audit
 from ..sca import cassette
 from .materialize import materialize
 from .metrics import compare, score
-
-
-class BenchSetupError(RuntimeError):
-    """The bench cannot produce valid numbers — same contract as triage exit 2."""
+from .plan import BenchSetupError, LabelPlan
 
 
 def load_labels(corpus: Path) -> dict[str, str]:
-    labels: dict[str, str] = {}
-    for i, line in enumerate(Path(corpus).read_text(encoding="utf-8").splitlines()):
-        if not line.strip():
-            continue
-        obj = json.loads(line)
-        fid = str(obj.get("finding_id") or obj.get("id") or f"{corpus.stem}:{i}")
-        if label := obj.get("label"):
-            labels[fid] = str(label).strip().lower()
-    return labels
+    return LabelPlan.from_findings(list(native.parse(corpus))).labels
 
 
 def run_bench(
@@ -47,13 +38,12 @@ def run_bench(
     scan_dir: Path | None = None,
 ) -> dict:
     corpus = Path(corpus)
-    labels = load_labels(corpus)
-    if not labels:
-        raise ValueError(f"{corpus}: no `label` field found — a benchmark needs ground truth")
-
     findings = list(native.parse(corpus))
-    if limit:
+    if limit is not None:
+        if limit <= 0:
+            raise BenchSetupError("--limit must be positive")
         findings = findings[:limit]
+    plan = LabelPlan.from_findings(findings)
 
     dependencies = sum(1 for f in findings if f.dependency is not None)
     if resolve_symbols and dependencies and not source_roots:
@@ -105,16 +95,21 @@ def run_bench(
                 findings, progress=progress
             )
         finally:
+            attempted_http_requests = client.http_requests if isinstance(client, BaseHTTPClient) else None
             client.close()
         audit.write_jsonl(run, out_dir / "verdicts-llm.jsonl")
-        card = score(run.records, labels, provider="llm", model=provider_cfg.model)
+        card = score(run.records, plan.labels, provider="llm", model=provider_cfg.model,
+                     expected_question_files=plan.question_files, expected_sast_ids=plan.sast_ids,
+                     expected_groups=plan.groups, expected_cwes=plan.cwes, manual_review_cwes=cfg.manual_review_cwes)
     finally:
         if symbols:
             symbols.close()
 
     result = compare([card])
     result["corpus"] = str(corpus)
-    result["labelled_findings"] = len(labels)
+    result["labelled_findings"] = len(plan.labels)
+    result["attempted_provider_http_requests"] = attempted_http_requests
+    result["provider_http_request_limit"] = provider_cfg.max_http_requests
     result["prompt_pack"] = cfg.prompt_pack
     result["source_roots"] = [str(r) for r in roots]
     result["materialized_corpus"] = materialized

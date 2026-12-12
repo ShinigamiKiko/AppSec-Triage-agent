@@ -26,12 +26,17 @@ class FastDecision:
     evidence: tuple[EvidenceQuote, ...]
 
 
-_RAW_OUTPUT = re.compile(r"\|\s*raw\b|dangerouslySetInnerHTML|v-html|innerHTML|\beval\s*\(", re.I)
+_RAW_OUTPUT = re.compile(r"\|\s*raw\b|dangerouslySetInnerHTML|v-html|innerHTML|\beval\s*\(", re.IGNORECASE)
 _EXTERNAL_INPUT = re.compile(
     r"\$_(?:GET|POST|REQUEST|COOKIE|FILES)|\$request\b|\breq(?:uest)?\b|getParameter\s*\(|\bparams\b",
-    re.I,
+    re.IGNORECASE,
 )
 _LITERAL_INTERNAL_PATH = re.compile(r"['\"](/(?!/|\\)[^'\"]*)['\"]")
+_SINGLE_ANCHOR = re.compile(
+    r"""<a\s+href\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)')\s*>(?:[^<>{}]*</a\s*>)?""",
+    re.IGNORECASE,
+)
+_STATIC_ROUTE = re.compile(r"""\{\{\s*path\(\s*(['"])[\w.-]+\1\s*\)\s*\}\}""")
 
 
 def _literal_internal_path(snippet: str) -> bool:
@@ -87,6 +92,18 @@ def _decision(finding: Finding, pkg: EvidencePackage, roots: list[Path]) -> Fast
     snippet = (finding.code_context.snippet or pkg.code_context or "").strip()
     if not snippet or _RAW_OUTPUT.search(snippet):
         return None
+    if (finding.rule_id or "").rsplit(".", 1)[-1] == "var-in-href":
+        # A larger context window can contain unrelated links. Use only a
+        # complete, unambiguous anchor from the scanner's own snippet.
+        if not finding.code_context.file_path.endswith(".twig"):
+            return None
+        anchor = _SINGLE_ANCHOR.fullmatch((finding.code_context.snippet or "").strip())
+        if not anchor:
+            return None
+        destination = (anchor[1] or anchor[2] or "").strip()
+        if not _STATIC_ROUTE.fullmatch(destination):
+            return None
+        snippet = destination
     lowered = snippet.lower()
     include_referrer = "includereferrer" in lowered
     if _EXTERNAL_INPUT.search(snippet) and not include_referrer:
@@ -103,13 +120,13 @@ def _decision(finding: Finding, pkg: EvidencePackage, roots: list[Path]) -> Fast
         framework = "symfony-easyadmin"
         reason = "The CRUD index URL is generated from the controller class, not request-controlled origin data."
         contract = _easyadmin_evidence(roots, include_referrer=False)
-    elif "redirecttoroute" in lowered or re.search(r"\b(?:path|route|reverse)\s*\(", snippet, re.I):
+    elif "redirecttoroute" in lowered or re.search(r"\b(?:path|route|reverse)\s*\(", snippet, re.IGNORECASE):
         framework = "framework-router"
         reason = "A named application route is resolved by the framework router, without an external origin."
     elif "uricomponentsbuilder.frompath" in lowered and _literal_internal_path(snippet):
         framework = "spring-mvc"
         reason = "UriComponentsBuilder receives a literal application-relative path."
-    elif re.search(r"(?:res\.redirect|ctx?\.redirect)\s*\(", snippet, re.I) and _literal_internal_path(snippet):
+    elif re.search(r"(?:res\.redirect|ctx?\.redirect)\s*\(", snippet, re.IGNORECASE) and _literal_internal_path(snippet):
         framework = "literal-internal-route"
         reason = "The redirect target is a single-slash application-relative path, not scheme-relative or external."
     elif _literal_internal_path(snippet):

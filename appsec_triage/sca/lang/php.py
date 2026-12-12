@@ -7,7 +7,7 @@ import re
 from .base import Bindings, CallMatch, LanguageRules, blank_comments, call_regex, line_of
 
 _QNAME = r"\\?[A-Za-z_][\w]*(?:\\[A-Za-z_][\w]*)*"
-_USE = re.compile(rf"^\s*use\s+(?P<kind>function\s+|const\s+)?(?P<body>[^;]+);", re.M)
+_USE = re.compile(r"^\s*use\s+(?P<kind>function\s+|const\s+)?(?P<body>[^;]+);", re.M)
 _NEW_ASSIGN = re.compile(
     rf"(?P<target>\$[A-Za-z_]\w*(?:\s*->\s*[A-Za-z_]\w*)*)\s*=\s*(?:new\s+(?P<new>{_QNAME})\s*\(|(?P<static>{_QNAME})\s*::\s*\w+\s*\()")
 _TYPED = re.compile(rf"(?P<type>\??{_QNAME})\s+(?:&\s*)?(?:\.\.\.\s*)?(?P<var>\$[A-Za-z_]\w*)")

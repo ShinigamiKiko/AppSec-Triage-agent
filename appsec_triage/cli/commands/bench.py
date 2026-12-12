@@ -14,6 +14,27 @@ from ...sca import cassette
 from ..common import progress
 
 
+def cmd_score(args: argparse.Namespace) -> int:
+    """Re-score saved reports without loading a provider or invoking any scanner."""
+    from ...evals.saved import score_saved
+
+    try:
+        if args.out and args.out.resolve() in {p.resolve() for p in (args.corpus, *args.verdicts)}:
+            raise BenchSetupError("--out must be separate from the inputs")
+        result = score_saved(args.corpus, args.verdicts, args.target)
+        if len(args.verdicts) > 1 and not result["run_id"]:
+            print("warning: legacy reports have no run ID. Cannot verify a common run.", file=sys.stderr)
+        content = json.dumps(result, indent=2, ensure_ascii=False)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(content + "\n", encoding="utf-8")
+    except (BenchSetupError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(content)
+    return 0 if result["target_met"] else 1
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     cfg = load_pipeline_config(args.config)
     cfg.lsp = load_lsp_config()

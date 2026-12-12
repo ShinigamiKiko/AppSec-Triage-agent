@@ -111,7 +111,12 @@ RUN wolfee version
 WORKDIR /app
 COPY . /app
 RUN pip install -e . \
+    && python -m appsec_triage.sca.precompile --languages "${CODEQL_LANGUAGES}" \
     && appsec-triage doctor
+
+# Optional artifacts bundled before the image build; misses use the normal resolver/network.
+ENV APPSEC_RESOLVE_SNAPSHOT=/app/snapshots/resolve \
+    APPSEC_HTTP_SNAPSHOT=/app/snapshots/http
 
 VOLUME ["/out"]
 

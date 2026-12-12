@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any, Literal
 
@@ -151,6 +152,7 @@ class EvidencePackage(BaseModel):
     reachability: str | None = None
     lsp_required_missing: bool = False
     lsp_resolved_clean: bool = False
+    codeql_sink_code: str = ""
     dependency: DependencyInfo | None = None
     history: list[str] = Field(default_factory=list)
     evidence_blocks: list[str] = Field(default_factory=list)
@@ -160,12 +162,55 @@ class EvidencePackage(BaseModel):
     repository_bytes_read: int = 0
     code_questions: list[str] = Field(default_factory=list)
     code_facts: list[str] = Field(default_factory=list)
+    tool_evidence: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def has_resolved_symbol(self) -> bool:
+        if self.symbol_context:
+            return True
+        for fact in self.code_facts:
+            call, _, reply = fact.partition(") → ")
+            tool = call.partition("(")[0]
+            if tool not in {"lsp_find_usages", "lsp_find_symbol", "lsp_references", "lsp_callers", "lsp_definition"}:
+                continue
+            # Older reports store just the resolved location. Errors may also mention
+            # file:line, so a location embedded in prose does not establish a hit.
+            if re.fullmatch(r"\S+:\d+", reply):
+                return True
+            if tool == "lsp_find_usages":
+                if reply.startswith("Psalm (") and re.search(r" - \S+:\d+:", reply):
+                    return True
+                if reply.startswith("- ") and re.search(r" → \S+:\d+ \(", reply):
+                    return True
+            elif reply.startswith("- ") and re.search(r":\d+\b", reply):
+                return True
+        return False
+
+    @property
+    def resolver_verified(self) -> bool:
+        return self.has_resolved_symbol or bool(self.reachability and self.repository_code_collected)
+
+    def blocks(self) -> dict[str, str]:
+        blocks = {"context": self.code_context or ""}
+        for prefix, values in (("trace", self.trace), ("symbol", self.symbol_context),
+                               ("repo", self.evidence_blocks), ("fact", self.code_facts)):
+            blocks.update({f"{prefix}-{index}": value for index, value in enumerate(values, 1)})
+        return blocks
+
+    def reference(self, block_id: str, first: int, last: int) -> str | None:
+        block = self.blocks().get(block_id)
+        if block is None or first < 1 or last < first:
+            return None
+        lines = block.splitlines()
+        if last > len(lines):
+            return None
+        return "\n".join(lines[first - 1:last])
 
     def quotable_text(self) -> str:
-        """Exactly the text the model was shown, used to verify its quotes."""
+        """The prompt material without presentation-only citation markers."""
         from .context.builder import render_for_prompt
 
-        return render_for_prompt(self)
+        return render_for_prompt(self, mark_citations=False)
 
 
 class VerdictLabel(str, Enum):
@@ -220,9 +265,20 @@ class EvidenceQuote(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    quote: str = Field(description="Copied character-for-character from the input. Never paraphrased.")
+    quote: str = Field(default="", description="Verbatim text, or empty when a block reference is provided.")
+    block_id: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
     why: str = Field(default="", description="What this line proves. Free prose belongs here, not in `quote`.")
     grounded: bool = True
+
+    def resolve(self, pkg: EvidencePackage) -> EvidenceQuote:
+        if not self.block_id:
+            return self
+        text = None
+        if self.start_line is not None and self.end_line is not None:
+            text = pkg.reference(self.block_id, self.start_line, self.end_line)
+        return self.model_copy(update={"quote": text or "", "grounded": bool(text and text.strip())})
 
 
 class Verdict(BaseModel):
@@ -283,6 +339,8 @@ class SCASummary(BaseModel):
     condition_hits: list[str] = Field(default_factory=list)
     exploitability: str = ""
     audit: str = ""
+    audit_zones: dict[str, dict[str, str]] = Field(default_factory=dict)
+    tool_evidence: dict[str, str] = Field(default_factory=dict)
     closure_kind: str = ""
     audited: bool = False
     route: str = ""
@@ -315,6 +373,9 @@ class TriageRecord(BaseModel):
     symbol_context: list[str] = Field(default_factory=list)
     reachability: str | None = None
     challenge_note: str | None = None
+    challenge: dict = Field(default_factory=dict)
+    tool_evidence: dict[str, str] = Field(default_factory=dict)
+    evidence_blocks: dict[str, str] = Field(default_factory=dict)
     verdict: Verdict
     original_verdict: Verdict | None = None
     overrides: list[str] = Field(default_factory=list)
@@ -326,15 +387,22 @@ class TriageRecord(BaseModel):
     latency_ms: int | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
-    token_budget: dict[str, int | bool] | None = None
+    token_budget: dict[str, int | float | bool | None] | None = None
+    analysis_language: str = ""
     cost_usd: float | None = None
     attempts: int = 1
     error: str | None = None
     fingerprint: str | None = None
     reused: bool = False
+    shared_review_id: str | None = None
     sca: SCASummary | None = None
     code_questions: list[str] = Field(default_factory=list)
+    context_notes: list[str] = Field(default_factory=list)
     timings: dict[str, float] = Field(default_factory=dict)
+    stage_metrics: dict[str, dict[str, int | float]] = Field(default_factory=dict)
+    applicability_assessed: bool = True
+    recommendation: str | None = None
+    evidence_manifest: dict[str, str] = Field(default_factory=dict)
     exposure: str = ""
     """Who can reach the code: "" (not read), or "authenticated: …" when the application's
     access control puts the file behind a login. It orders the queue; it closes nothing."""

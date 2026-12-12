@@ -33,6 +33,8 @@ class ChainResult:
     reachability: govulncheck_mod.Verdict | None = None
     matched_symbol: str = ""
     audit: str = ""
+    audit_zones: dict[str, dict[str, str]] = field(default_factory=dict)
+    tool_evidence: dict[str, str] = field(default_factory=dict)
     closure_kind: str = ""
     audited: bool = False
     route: str = ""
@@ -101,6 +103,8 @@ class ChainResult:
             flaw=self.flaw,
             flaw_ru=self.flaw_ru,
             audit=self.audit,
+            audit_zones=self.audit_zones,
+            tool_evidence=self.tool_evidence,
             closure_kind=self.closure_kind,
             audited=self.audited,
             route=self.route,

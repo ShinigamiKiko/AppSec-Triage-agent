@@ -1,13 +1,20 @@
-"""Stable finding identity; verdicts are never reused across analysis runs."""
+"""Stable grouping identity and exact identity for completed baseline decisions."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 
 from .models import Finding
 
 _WS = re.compile(r"\s+")
+
+
+def decision_key(finding: Finding) -> str:
+    """Include the original coordinates and all scanner metadata, even for identical snippets."""
+    data = json.dumps(finding.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def fingerprint(finding: Finding) -> str:

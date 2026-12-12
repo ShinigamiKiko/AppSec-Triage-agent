@@ -9,9 +9,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .. import review
+from ..automation import needs_review
 from ..models import TriageRecord, VerdictLabel
 from ..pipeline import TriageRun
 from . import upgrades as upgrades_mod
+from .files import write_report
 
 _TABLE_CSS = """
 table.findings{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0;font-size:13px;
@@ -483,7 +485,7 @@ def _priority(r: TriageRecord) -> tuple[int, str, list[str]]:
     severe = severity in _SEVERE
     signals = [f"серьёзность: {severity}"]
 
-    if answer == "false_positive" and r.verdict.requires_human_review:
+    if answer == "false_positive" and needs_review(r):
         signals.append("закрытие ожидает проверки человеком")
         return (2, "P2", signals) if severe else (3, "P3", signals)
 
@@ -538,7 +540,9 @@ def _priority_cell(r: TriageRecord) -> str:
 
 def _finding_row(r: TriageRecord, *, russian: bool = False) -> str:
     answer, css = _ANSWER.get(r.verdict.verdict.value, ("—", "maybe"))
-    if r.verdict.verdict is VerdictLabel.false_positive and r.verdict.requires_human_review:
+    if not r.applicability_assessed:
+        answer, css = "Обновление · без оценки применимости", "maybe"
+    if r.verdict.verdict is VerdictLabel.false_positive and needs_review(r):
         answer, css = "FP · на проверке", "maybe"
     if r.sca and r.sca.package:
         what = f"<strong>{_e(r.sca.package)}</strong>"
@@ -579,7 +583,7 @@ def _finding_row(r: TriageRecord, *, russian: bool = False) -> str:
 def _kind_counts(records) -> str:
     tally = Counter(r.verdict.verdict for r in records)
     pending = sum(1 for r in records if r.verdict.verdict is VerdictLabel.false_positive
-                  and r.verdict.requires_human_review)
+                  and needs_review(r))
     return (f"<span class='tally yes'>{tally['confirmed']} подтверждено</span>"
             f"<span class='tally maybe'>{tally['unknown']} не решено</span>"
             f"<span class='tally no'>{tally['false_positive'] - pending} закрыто автоматически</span>"
@@ -645,9 +649,9 @@ def _confidence_html(v) -> str:
     band = v.confidence_band or "—"
     pct = max(0, min(100, round((v.confidence or 0) * 100)))
     rows = [
-        '<div class="confrow"><span class="conflabel">по проверкам</span>'
+        ('<div class="confrow"><span class="conflabel">по проверкам</span>'
         f'<span class="confbar"><i class="{_e(band)}" style="width:{pct}%"></i></span>'
-        f'<span class="confnum">{v.confidence:.2f}</span></div>'
+        f'<span class="confnum">{v.confidence:.2f}</span></div>')
     ]
     said = v.self_reported_confidence
     note = ""
@@ -732,6 +736,10 @@ def _why_html(r: TriageRecord, *, russian: bool = False) -> str:
             issues = "".join(f"<li>{_e(p)}</li>" for p in sca.problems[:5])
             step("Что не удалось проверить", f"<ul>{issues}</ul>", "checks")
 
+    if r.shared_review_id:
+        step("Совместная проверка блока Nginx",
+             f"<p>Заключение о наследовании заголовков общее для строк блока. "
+             f"Расход учтён в записи <code>{_e(r.shared_review_id)}</code>.</p>")
     if v.reason:
         by_model = r.decided_by in ("llm", "challenged") or bool(r.overrides)
         step("Модель рассудила" if by_model else "Основание", f"<p>{_e(v.reason)}</p>")
@@ -753,7 +761,7 @@ def _why_html(r: TriageRecord, *, russian: bool = False) -> str:
         "Итог",
         f'<p><span class="badge {v.verdict.value}">{_verdict_ru(v.verdict.value)}</span>'
         f" — решил: <b>{_e(decided)}</b>"
-        + (" · нужен человек" if v.requires_human_review else "")
+        + (" · нужен человек" if needs_review(r) else "")
         + "</p>",
         "final",
     )
@@ -763,11 +771,12 @@ def _why_html(r: TriageRecord, *, russian: bool = False) -> str:
 
 def _record_html(r: TriageRecord, *, russian: bool = False) -> str:
     v = r.verdict
+    status = "Рекомендовано обновление · применимость не оценивалась" if not r.applicability_assessed else _verdict_ru(v.verdict.value)
     sym = v.vulnerable_symbol
     sym_summary = f'<span class="sym">{_e(sym.name)}</span>' if sym else ""
     parts = [
         (f'<details class="k-{_kind_of(r)}"><summary>'
-        f'<span class="badge {v.verdict.value}">{_verdict_ru(v.verdict.value)}</span>'
+        f'<span class="badge {v.verdict.value}">{_e(status)}</span>'
         f'<span class="cwe">{_e(r.cwe or "—")}</span>'
         f"{sym_summary}"
         f'<span class="path" title="{_e(_location(r))}">{_e(_location(r))}</span>'
@@ -820,7 +829,9 @@ def _record_html(r: TriageRecord, *, russian: bool = False) -> str:
     parts.append(_dataflow_html(v))
 
     parts.append(_confidence_html(v))
-    if v.verdict.value == "unknown" and v.blocking_question:
+    if v.verdict.value == "unknown" and v.blocking_question and not any(
+        q.text == v.blocking_question.strip() for q in brief.questions
+    ):
         parts.append(
             f'<h4>Что решило бы вопрос</h4><p class="blocking">{_e(v.blocking_question)}</p>'
         )
@@ -836,7 +847,7 @@ def _record_html(r: TriageRecord, *, russian: bool = False) -> str:
     meta = [
         f"класс доказательства: {_e(v.evidence_class.value)}",
         f"решил: {_e(_DECIDED_BY.get(r.decided_by, r.decided_by))}",
-        f"нужен человек: {'да' if v.requires_human_review else 'нет'}",
+        f"нужен человек: {'да' if needs_review(r) else 'нет'}",
         f"провайдер: {_e(r.provider)}",
         f"модель: {_e(r.model or '—')}",
         f"промпт: {_e(r.prompt_id)} v{_e(r.prompt_version)}",
@@ -904,8 +915,8 @@ def _image_hygiene_html(run: TriageRun) -> str:
 def _business_logic_html(run: TriageRun | None, warnings: Sequence[str], *,
                          russian: bool, password_hashers: Sequence[dict]) -> str:
     parts = ['<section id="business-logic"><h2>Бизнес-логика</h2>',
-             '<p class="section-note">Статическая проверка объектного доступа (IDOR), '
-             'авторизации и применения алгоритмов хеширования.</p>']
+             ('<p class="section-note">Статическая проверка объектного доступа (IDOR), '
+              'авторизации и применения алгоритмов хеширования.</p>')]
     if warnings:
         items = "".join(f"<li>{_e(warning)}</li>" for warning in warnings)
         parts.append(f'<div class="cov warn"><strong>Ограничения проверки</strong><ul>{items}</ul></div>')
@@ -949,7 +960,7 @@ def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = Fa
     total = len(run.records)
     overridden = sum(1 for r in run.records if r.overrides)
     in_scope = run.in_scope
-    review = sum(r.verdict.requires_human_review for r in in_scope)
+    review = len(in_scope) - run.auto_decided_eligible
     excluded = [r for r in run.records if r.decided_by == "scope"]
     cards = [
         ("Находок SAST/SCA", total, ""),
@@ -1023,8 +1034,5 @@ def render(run: TriageRun, *, title: str = "SAST LLM Triage", russian: bool = Fa
 def write(run: TriageRun, path: Path, *, title: str = "SAST LLM Triage",
           russian: bool = False, business_logic: TriageRun | None = None,
           business_warnings: Sequence[str] = (), password_hashers: Sequence[dict] = ()) -> Path:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(run, title=title, russian=russian, business_logic=business_logic,
-                           business_warnings=business_warnings, password_hashers=password_hashers), encoding="utf-8")
-    return path
+    return write_report(path, render(run, title=title, russian=russian, business_logic=business_logic,
+                                     business_warnings=business_warnings, password_hashers=password_hashers))

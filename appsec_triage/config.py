@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -74,10 +75,26 @@ class ProviderConfig:
 
     pricing: dict[str, float] = field(default_factory=dict)
     budget_usd: float | None = None
+    max_http_requests: int | None = None
     keep_raw_response: bool = False
     tool_calling: bool = True
 
     options: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        cap = self.max_http_requests
+        if cap is not None and (type(cap) is not int or cap < 0):
+            raise ConfigError("provider: max_http_requests must be a non-negative integer or null")
+        if self.budget_usd is not None:
+            message = "provider: budget_usd must be a finite non-negative amount or null"
+            if isinstance(self.budget_usd, bool):
+                raise ConfigError(message)
+            try:
+                self.budget_usd = float(self.budget_usd)
+            except (TypeError, ValueError, OverflowError):
+                raise ConfigError(message) from None
+            if not math.isfinite(self.budget_usd) or self.budget_usd < 0:
+                raise ConfigError(message)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProviderConfig:
@@ -148,6 +165,7 @@ class ScopeConfig:
     only_cwes: list[str] = field(default_factory=list)
     min_severity: str | None = None
     only_ecosystems: list[str] = field(default_factory=list)
+    exclude_vendored_github_workflows: bool = False
 
 
 @dataclass(slots=True)
@@ -186,6 +204,9 @@ class VerificationConfig:
     challenge_closures_above_consequence: int = 0
     challenge_kinds: list[str] = field(default_factory=lambda: ["weakness"])
     downgrade_confirmed: bool = True
+    max_claims: int = 3
+    max_tool_calls: int = 5
+    max_turns: int = 2
 
 
 @dataclass(slots=True)
@@ -216,13 +237,18 @@ class PipelineConfig:
     max_trace_steps: int = 12
     max_evidence_chars: int = 32000
     context_retrieval_rounds: int = 2
-    code_walk_first: bool = True
+    code_walk_first: bool = False
     # Where things live in the project (routes, access control, ...) from the stack
     # profiles, shown to the code walk as a starting point. Off to measure without it.
     project_map: bool = True
     slow_finding_seconds: int = 900
     max_tool_calls: int = 20
     finding_token_limit: int | None = None
+    finding_timeout_s: float = 900
+    stalled_tool_calls: int = 3
+    tool_history_keep_turns: int = 2
+    recommend_updates_without_assessment: bool = True
+    baseline_report: str | list[str] = ""
     # Older job configurations use the idor_* names.
     idor_audit: bool = False
     business_logic_audit: bool = False
@@ -243,10 +269,15 @@ class PipelineConfig:
     nvd_api_key: str | None = None
     govulncheck_report: str | None = None
     scan_out_dir: str | None = None
+    sast_retrieval_max_turns: int | None = None
 
     def __post_init__(self) -> None:
+        if self.sast_retrieval_max_turns is not None and self.sast_retrieval_max_turns < 1:
+            raise ConfigError("sast_retrieval_max_turns must be positive")
         if self.finding_token_limit is not None and self.finding_token_limit <= 0:
             raise ConfigError("finding_token_limit must be positive")
+        if self.finding_timeout_s <= 0 or self.stalled_tool_calls < 1:
+            raise ConfigError("finding_timeout_s and stalled_tool_calls must be positive")
         configured = {normalize_cwe(item) for item in (self.manual_review_cwes or ())}
         configured.discard("")
         self.manual_review_cwes = list(DEFAULT_MANUAL_REVIEW_CWES) + sorted(

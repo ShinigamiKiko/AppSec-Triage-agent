@@ -7,11 +7,9 @@ import logging
 import re
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from .. import timing
 from ..prompts import registry
 from . import codeql_reach
 
@@ -61,6 +59,7 @@ class Investigation:
     via_tools: bool = False
     tool_calls: int = 0
     package_used: bool | None = None
+    tool_evidence: dict[str, str] = field(default_factory=dict)
     lsp_log: list[str] = field(default_factory=list)
     lsp_not_called: list[str] = field(default_factory=list)
     lsp_called: list[str] = field(default_factory=list)
@@ -318,7 +317,6 @@ class _Session:
     def code_question(self, method: str, arguments: dict) -> str:
         """One entity question to the project's language servers, logged for the report."""
         from ..lsp.code_tools import as_int
-        from ..redact import redact_secrets
 
         code = self.code
         file = str(arguments.get("file") or "").replace("\\", "/")
@@ -492,62 +490,23 @@ def _investigate_with_tools(client, session: _Session, material: str, rounds: in
 
         tools += reading_tools(_function_tool) + function_tools(_function_tool)
     offered = {tool["function"]["name"] for tool in tools}
-    messages = [{"role": "system", "content": registry.step("codeql-agent-tools")}, {"role": "user", "content": material}]
-    for turn_no in range(1, max(max(1, rounds) * 3, max_calls + 2) + 1):
-        left = getattr(client, "budget_left_usd", None)
-        if isinstance(left, (int, float)) and not isinstance(left, bool) and left <= 0:
-            result.detail = "бюджет прогона исчерпан"
-            break
-        try:
-            turn = client.chat_tools(messages, tools)
-        except Exception as exc:  # noqa: BLE001 - the chain's own search still runs
-            if "tool" in str(exc).lower() or "function" in str(exc).lower():
-                log.info("codeql investigation: native tools rejected, falling back to JSON protocol")
-                _investigate_with_json(client, session, material, rounds)
-                return
-            log.warning("codeql investigation turn %d failed for %s: %s",
-                        turn_no, getattr(session.advisory, "advisory_id", "?"), exc)
-            result.detail = f"ход {turn_no} не выполнен: {exc}"
-            break
-        if not turn.tool_calls:
-            break
-        messages.append(turn.message)
-        answers: list[str | None] = [None] * len(turn.tool_calls)
-        allowed: list[int] = []
-        for index, call in enumerate(turn.tool_calls):
-            if result.tool_calls >= max_calls:
-                answers[index] = "Not run: the limit of questions to the analyser is reached."
-            else:
-                result.tool_calls += 1
-                allowed.append(index)
+    from ..llm.tools import run_tool_loop
 
-        def ask(index: int) -> str:
-            call = turn.tool_calls[index]
-            log.info("model tool call for %s: %s(%s)", getattr(session.advisory, "advisory_id", "?"),
-                     call.name, json.dumps(call.arguments, ensure_ascii=False)[:300])
-            return _run_tool(session, call.name, call.arguments, offered)
-
-        package = [i for i in allowed if turn.tool_calls[i].name == "check_package"]
-        rest = [i for i in allowed if i not in package]
-        for index in package:
-            answers[index] = ask(index)
-        stop = result.package_used is False
-        if not stop and rest:
-            if len(rest) > 1 and parallel > 1:
-                with ThreadPoolExecutor(max_workers=min(parallel, len(rest))) as pool:
-                    for index, answer in zip(rest, pool.map(timing.carry(ask), rest)):
-                        answers[index] = answer
-            else:
-                for index in rest:
-                    answers[index] = ask(index)
-        for call, content in zip(turn.tool_calls, answers):
-            if content is not None:
-                messages.append(client.tool_result_message(call, content))
-        if stop:
-            return
-        if result.tool_calls >= max_calls:
-            result.detail = result.detail or f"достигнут лимит в {max_calls} вопросов к {session.engine}"
-            break
+    handlers = {name: (lambda args, name=name: _run_tool(session, name, args, offered)) for name in offered}
+    loop = run_tool_loop(
+        client, registry.step("codeql-agent-tools"), material, tools, handlers,
+        max_calls=max_calls, max_turns=max(max(1, rounds) * 3, max_calls + 2), parallel=parallel,
+        stalled_limit=3, history_keep_turns=2,
+        priority_tools={"check_package"}, stop_when=lambda: result.package_used is False,
+    )
+    result.tool_calls += loop.calls
+    if loop.error and not loop.calls and getattr(client, "supports_tools", None) is False:
+        _investigate_with_json(client, session, material, rounds)
+        return
+    if loop.error:
+        result.detail = loop.error
+    # Keep the full originals even when old history blocks were shortened for the model.
+    result.tool_evidence.update(loop.evidence)
 
 
 def _investigate_with_json(client, session: _Session, material: str, rounds: int) -> None:

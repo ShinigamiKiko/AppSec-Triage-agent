@@ -15,6 +15,31 @@ log = logging.getLogger(__name__)
 
 _SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
 
+_DEPENDENCY_WORKFLOW = re.compile(
+    r"(?:vendor/[\w.-]+/[\w.-]+|node_modules/(?:@[\w.-]+/)?[\w.-]+)"
+    r"/\.github/workflows/[\w.-]+\.ya?ml"
+)
+
+
+def _vendored_workflow(finding: Finding) -> bool:
+    if finding.rule_id != "githubsecuritylab/actions/unpinned-tag" or finding.dependency:
+        return False
+    locations = finding.raw.get("locations")
+    if not isinstance(locations, list) or len(locations) != 1 or not isinstance(locations[0], dict):
+        return False
+    physical = locations[0].get("physicalLocation")
+    artifact = physical.get("artifactLocation") if isinstance(physical, dict) else None
+    if not isinstance(artifact, dict):
+        return False
+    path = finding.code_context.file_path
+    return (
+        artifact.get("uriBaseId") == "%SRCROOT%"
+        and artifact.get("uri") == path
+        and not {".", ".."}.intersection(path.split("/"))
+        and _DEPENDENCY_WORKFLOW.fullmatch(path) is not None
+    )
+
+
 _ECOSYSTEM_ALIASES = {
     "go": "go", "golang": "go",
     "npm": "npm", "node": "npm", "nodejs": "npm", "javascript": "npm",
@@ -57,8 +82,10 @@ def _excluded_record(finding: Finding, rule: str, why: str,
         finding_id=finding.finding_id,
         cwe=finding.cwe,
         file_path=finding.code_context.file_path,
+        start_line=finding.code_context.start_line,
+        severity=finding.severity,
         rule_id=finding.rule_id,
-        kind="business_logic" if finding.kind == "business_logic" else "weakness",
+        kind="dependency" if finding.dependency else finding.kind,
         fingerprint=_fingerprint(finding),
         verdict=Verdict(
             verdict=VerdictLabel.false_positive,
@@ -89,6 +116,16 @@ def apply(findings: list[Finding], cfg: ScopeConfig) -> ScopeResult:
     ecosystems = {_ecosystem(e) for e in cfg.only_ecosystems if e and e.strip()}
 
     for f in findings:
+        if cfg.exclude_vendored_github_workflows and _vendored_workflow(f):
+            key = "vendored_github_workflow"
+            record = _excluded_record(f, key, (
+                f"{f.code_context.file_path} is a dependency's workflow. GitHub Actions discovers "
+                "this repository's workflows under its root .github/workflows/."
+            ), EvidenceClass.identifier_only)
+            record.applicability_assessed = False
+            result.excluded.append(record)
+            result.counts[key] = result.counts.get(key, 0) + 1
+            continue
         if pat := _matches(f.rule_id, cfg.exclude_rules):
             result.excluded.append(_excluded_record(f, pat, "rule is excluded from triage"))
             result.counts[f"rule:{pat}"] = result.counts.get(f"rule:{pat}", 0) + 1

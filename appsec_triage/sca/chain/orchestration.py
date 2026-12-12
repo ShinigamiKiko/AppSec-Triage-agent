@@ -24,6 +24,7 @@ from .helpers import (_CODEQL_LANGUAGE, _finding_call_site, _flaw_of, _needs_llm
                       _render_finding_trace)
 from .models import ChainResult
 from .support import ChainSupport
+from ... import timing
 
 from ..verdict import CVEVerdict, decide
 
@@ -87,7 +88,7 @@ class DependencyChain(ChainSupport):
 
         wanted: dict[tuple[str, str], set[tuple[str, str]]] = {}
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = {pool.submit(resolve, item): item for item in todo}
+            futures = {pool.submit(timing.carry(resolve), item): item for item in todo}
             for done, future in enumerate(as_completed(futures), 1):
                 if progress:
                     progress(done, len(todo))
@@ -343,6 +344,7 @@ class DependencyChain(ChainSupport):
         path_proven = (codeql_first and api_answer is not None and matched_symbol.rsplit("::", 1)[-1] == symbol.function
                        and isinstance(api_answer.dataflow(matched_symbol), codeql_reach.Reached))
         model_reached = None
+        tool_evidence = {}
         lsp_audit = None
         lsp_tools = (lsp_tools_mod.LSPTools(self._lsp, self._roots[0], dependency.ecosystem or "",
                                             api_package, dependency.installed_version or "")
@@ -378,6 +380,8 @@ class DependencyChain(ChainSupport):
                 codeql_calls.append(f"модель → исследование {symbol} для {dependency.package} взято из "
                                     "другой находки с тем же advisory, пакетом, символом и версией")
             codeql_calls.extend(f"модель → {line}" for line in investigation.lsp_log)
+            from ...context.evidence import _redact
+            tool_evidence.update({key: _redact(value) for key, value in investigation.tool_evidence.items()})
             if investigation.lsp_called:
                 problems.append("LSP нашёл вызовы уязвимой функции из кода проекта: "
                                 + " | ".join(investigation.lsp_called)[:400])
@@ -596,10 +600,12 @@ class DependencyChain(ChainSupport):
              call_evidence=_call_evidence(found, api_answer, investigation_used=bool(matched_symbol and api_answer)),
              entry_points=entry_names)
         checked = closure_audit or graph_audit
+        result.tool_evidence = tool_evidence
         if result.decision.verdict is CVEVerdict.NOT_CALLED:
             checked = lsp_audit
         if checked is not None:
             result.audit = checked.render()
+            result.audit_zones = checked.zones
             result.closure_kind = checked.kind
             result.audited = checked.checked
         verdict = result.decision.verdict

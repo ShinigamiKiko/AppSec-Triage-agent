@@ -147,7 +147,7 @@ def _to_finding(obj: dict[str, Any], fallback_id: str) -> Finding:
 
 def parse(path: Path) -> Iterator[Finding]:
     path = Path(path)
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
 
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         for i, line in enumerate(text.splitlines()):

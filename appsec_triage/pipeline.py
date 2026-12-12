@@ -8,29 +8,28 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import codewalk, fastpath, records, review_policy, timing
 from . import deployment as deployment_ctx
-from . import fastpath
-from . import codewalk
-from . import records
-from . import review_policy
 from . import reuse as reuse_mod
 from . import scope as scope_filter
-from . import timing
 from . import verify as verify_pass
+from .automation import decision_status, enforce_completion, needs_review
 from .config import PipelineConfig, ProviderConfig
-from .context import builder, deps, heuristics
+from .context import builder, deps, heuristics, nginx_headers
 from .context import routes as route_index
 from .context import stack as stack_detect
 from .context.builder import HistoryStore
+from .context.codeql import CodeQLEvidence
 from .context.evidence import RepositoryEvidence, _redact
 from .context.source import SourceResolver
-from .llm.base import FindingBudget, LLMClient, LLMError
+from .llm.base import FindingBudget, LLMClient, LLMError, RequestPlan, http_request_count
+from .llm.tools import supports_tools
 from .lsp.service import LSPService
 from .models import (
     EvidenceClass,
@@ -42,8 +41,6 @@ from .models import (
 from .prompts import registry
 from .validate import postvalidation
 from .validate.schema import VERDICT_SCHEMA, SchemaError, parse_verdict
-
-from .llm.tools import supports_tools
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +103,9 @@ class TriageRun:
     spend_usd: float | None = None
     model_calls: int = 0
     provenance: dict[str, object] = field(default_factory=dict)
+    preparation_metrics: dict = field(default_factory=dict)
+    http_requests: int = 0
+    preflight_http_requests: int = 0
 
     def __post_init__(self) -> None:
         if self.scope_excluded is None:
@@ -113,10 +113,11 @@ class TriageRun:
 
     @property
     def triaged_count(self) -> int:
-        """Findings with a model-produced verdict, including corrected verdicts."""
-        return sum(1 for r in self.records
-                   if r.decided_by in {"llm", "challenged"}
-                   or (r.decided_by == "post_validation" and r.original_verdict is not None))
+        """Distinct reviews performed by the model during this pass."""
+        return sum(1 for r in self.records if not r.reused
+                   and (not r.shared_review_id or r.shared_review_id == r.finding_id)
+                   and (r.decided_by in {"llm", "challenged"}
+                        or (r.decided_by == "post_validation" and r.original_verdict is not None)))
 
     @property
     def in_scope(self) -> list[TriageRecord]:
@@ -124,29 +125,18 @@ class TriageRun:
 
     @property
     def false_positive_pending_review(self) -> int:
-        return sum(r.verdict.verdict is VerdictLabel.false_positive and r.verdict.requires_human_review
+        return sum(r.verdict.verdict is VerdictLabel.false_positive and needs_review(r)
                    for r in self.in_scope)
 
     @property
     def auto_eligible(self) -> int:
-        return sum(
-            not record.error
-            and record.verdict.verdict is not VerdictLabel.unknown
-            and (not record.verdict.requires_human_review
-                 or record.verdict.verdict is VerdictLabel.false_positive)
-            for record in self.in_scope
-        )
+        return sum(decision_status(r) == "automatic" or
+                   (r.verdict.verdict is VerdictLabel.false_positive and decision_status(r) == "manual")
+                   for r in self.in_scope)
 
     @property
     def auto_decided_eligible(self) -> int:
-        return sum(
-            not record.verdict.requires_human_review
-            for record in self.in_scope
-            if not record.error
-            and record.verdict.verdict is not VerdictLabel.unknown
-            and (not record.verdict.requires_human_review
-                 or record.verdict.verdict is VerdictLabel.false_positive)
-        )
+        return sum(decision_status(r) == "automatic" for r in self.in_scope)
 
     @property
     def auto_decision_pct(self) -> float:
@@ -155,7 +145,7 @@ class TriageRun:
     @property
     def auto_closed(self) -> int:
         return sum(1 for r in self.in_scope if r.verdict.verdict is VerdictLabel.false_positive
-                   and not r.verdict.requires_human_review)
+                   and decision_status(r) == "automatic")
 
     @property
     def noise_reduction_pct(self) -> float:
@@ -189,9 +179,21 @@ class TriagePipeline:
         symbols: LSPService | None = None,
         *,
         dependency_manifest_root: Path | None = None,
+        analysis_manifest: dict | None = None,
     ) -> None:
         self.client = client
-        self._finding_budgets: dict[str, FindingBudget] = {}
+        self.analysis_manifest = analysis_manifest or {}
+        self._baseline = {}
+        if cfg.baseline_report:
+            from .config import ConfigError
+            from .report.audit import read_reports
+            paths = cfg.baseline_report if isinstance(cfg.baseline_report, list) else [cfg.baseline_report]
+            try:
+                previous_rows, _ = read_reports([Path(p) for p in paths])
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"invalid baseline report: {exc}") from exc
+            self._baseline = {r.evidence_manifest["finding_sha256"]: r for r in previous_rows
+                              if r.evidence_manifest.get("finding_sha256") and r.fingerprint}
         self.provider_cfg = provider_cfg
         self.cfg = cfg
         self.history = history
@@ -222,6 +224,16 @@ class TriagePipeline:
                 len(self.deps_index.dev_only),
                 ", ".join(self.deps_index.lockfiles_read),
             )
+        from .scanners.tools import CodeQLScanner
+        databases = CodeQLScanner.databases(cfg.scan_out_dir) if cfg.scan_out_dir else {}
+        codeql_binary = "codeql"
+        if databases:
+            from .config import ConfigError, load_scanner_config
+            try:
+                codeql_binary = CodeQLScanner(load_scanner_config("codeql")).resolve_binary("codeql")
+            except ConfigError as exc:
+                log.warning("codeql profile unreadable, using PATH: %s", exc)
+        self.sast_codeql = CodeQLEvidence(databases, codeql_binary)
         self.dep_chain = None
         if getattr(cfg, "resolve_vulnerable_symbols", False):
             from .sca.chain import DependencyChain
@@ -244,22 +256,6 @@ class TriagePipeline:
                     )
                 log.info("call-graph reachability for %d advisories",
                          len(reachability.verdicts))
-
-            databases: dict[str, Path] = {}
-            codeql_binary = "codeql"
-            scan_dir = getattr(cfg, "scan_out_dir", None)
-            if scan_dir:
-                from .config import ConfigError, load_scanner_config
-                from .scanners.tools import CodeQLScanner
-
-                databases = CodeQLScanner.databases(scan_dir)
-                if databases:
-                    log.info("codeql databases for dependency dataflow: %s",
-                             ", ".join(sorted(databases)))
-                    try:
-                        codeql_binary = CodeQLScanner(load_scanner_config("codeql")).resolve_binary("codeql")
-                    except ConfigError as exc:
-                        log.warning("codeql scanner profile unreadable, querying via PATH: %s", exc)
 
             psalm_binary = None
             try:
@@ -299,37 +295,141 @@ class TriagePipeline:
         if self.stacks:
             log.info("stack conventions in play: %s", ", ".join(s.id for s in self.stacks))
 
-    def triage_one(self, finding: Finding) -> TriageRecord:
+    def _reuse_completed(self, finding: Finding, manifest: dict[str, str],
+                         previous: TriageRecord | None) -> TriageRecord | None:
+        if (manifest and previous is not None and previous.evidence_manifest == manifest
+                and previous.fingerprint == reuse_mod.fingerprint(finding)
+                and previous.kind == ("dependency" if finding.dependency else finding.kind)
+                and decision_status(previous) == "automatic" and not previous.shared_review_id
+                and previous.verdict.verdict is VerdictLabel.false_positive
+                and (not verify_pass.should_challenge(previous, self.cfg.verification)
+                     or previous.challenge.get("survives") is True)
+                and not any("incomplete" in text.lower() for text in [
+                    *previous.context_notes, *previous.code_questions, *previous.overrides,
+                    *previous.evidence_blocks.values()])):
+            return previous.model_copy(update={"finding_id": finding.finding_id, "reused": True,
+                                               "timings": {}, "stage_metrics": {}, "token_budget": None,
+                                               "prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0,
+                                               "latency_ms": 0, "attempts": 0})
+        return None
+
+    def _recover(self, items: Sequence[Finding], resume_records: Iterable[TriageRecord],
+                 invalid_resume_ids: Iterable[str] = ()
+                 ) -> tuple[dict[str, TriageRecord], dict[str, int]]:
+        """Check exact inputs before scheduling any billable preparation."""
+        journal = {}
+        if all(isinstance(value, str) and value.strip() for value in (
+                self.analysis_manifest.get("source_commit"), self.analysis_manifest.get("resume_key"))):
+            journal = {row.finding_id: row for row in resume_records}
+        ready: dict[str, TriageRecord] = {}
+        counts = {"journal": 0, "baseline": 0}
+        if not journal and not self._baseline:
+            return ready, counts
+        identities = Counter(f.finding_id for f in items)
+        invalid = set(invalid_resume_ids)
+        for finding in items:
+            fid = finding.finding_id
+            if identities[fid] != 1 or fid in invalid:
+                continue
+            # A newer failed attempt must supersede an older, successful baseline.
+            previous = journal.get(fid)
+            origin = "journal"
+            if previous is None and self._baseline:
+                previous = self._baseline.get(reuse_mod.decision_key(finding))
+                origin = "baseline"
+            if previous is None or previous.finding_id != fid:
+                continue
+            if record := self._reuse_completed(finding, self._decision_manifest(finding), previous):
+                ready[fid] = record
+                counts[origin] += 1
+        return ready, counts
+
+    def triage_one(self, finding: Finding, *, budget: FindingBudget | None = None) -> TriageRecord:
         """One finding, with the seconds each stage took written into the record."""
         timings: dict[str, float] = {}
+        metrics: dict = {}
         started = time.monotonic()
-        budget = None
-        if self.cfg.finding_token_limit:
-            budget = self._finding_budgets.pop(finding.finding_id, None) or FindingBudget(self.cfg.finding_token_limit)
-        with timing.collecting(timings), budget.active() if budget else nullcontext():
+        manifest = self._decision_manifest(finding)
+        # A supplied budget belongs to a run which already checked all candidates.
+        if budget is None and self._baseline:
+            previous = self._baseline.get(manifest.get("finding_sha256") or reuse_mod.fingerprint(finding))
+            if record := self._reuse_completed(finding, manifest, previous):
+                return record
+        budget = budget or FindingBudget(self.cfg.finding_token_limit, timeout_s=self.cfg.finding_timeout_s)
+        with timing.collecting(timings, metrics), budget.active():
             try:
                 record = self._triage_one(finding, timings)
+                if not (record.error or record.challenge.get("error")):
+                    budget.check_final()
             except Exception as exc:
                 if self.cfg.fail_fast or _fatal_of(self.client) is not None:
                     raise
                 log.exception("triage failed for %s", finding.finding_id)
                 record = _error_record(finding, self.provider_cfg, exc)
             record = review_policy.enforce(record, self.cfg.manual_review_cwes)
-        if budget:
-            record.token_budget = {"limit": budget.limit, "charged": budget.charged,
-                                   "estimated": budget.estimated, "requests": budget.calls, "refused": budget.refused}
+        record.token_budget = {"limit": budget.limit, "charged": budget.charged,
+                               "estimated": budget.estimated, "requests": budget.calls, "refused": budget.refused}
+        if record.error or record.challenge.get("error"):
+            record.attempts = budget.calls
+            record.latency_ms = round(1000 * (time.monotonic() - started))
+        record = enforce_completion(record)
         timings["total"] = round(time.monotonic() - started, 1)
         record.timings = {k: round(v, 1) for k, v in timings.items()}
+        record.stage_metrics = metrics
+        record.evidence_manifest = manifest
+        language = (finding.dependency.ecosystem if finding.dependency else
+                    Path(finding.code_context.file_path).suffix.lstrip(".")) or "unknown"
+        record.analysis_language = {
+            "npm": "javascript", "js": "javascript", "ts": "javascript", "tsx": "javascript", "jsx": "javascript",
+            "composer": "php", "pypi": "python", "py": "python", "maven": "java", "nuget": "csharp", "cs": "csharp",
+        }.get(language.lower(), language.lower())
         if self.exposure is not None and finding.dependency is None and not finding.misconfiguration:
             try:
                 record.exposure = self.exposure.of(finding.code_context.file_path or "")
-            except Exception:  # noqa: BLE001 - ordering help, never a reason to lose the verdict
+            except Exception:
                 log.debug("exposure of %s not read", finding.code_context.file_path, exc_info=True)
         log.info("finding %s stages: %s", finding.finding_id,
                  ", ".join(f"{k} {v:.0f}s" for k, v in record.timings.items()))
         return record
 
+    def _decision_manifest(self, finding: Finding) -> dict[str, str]:
+        """Reuse needs full scope hashes AND the advisory as refreshed in this job."""
+        import dataclasses
+        import hashlib
+
+        key = self.analysis_manifest.get("analysis_reuse_key")
+        if (not key or not self.analysis_manifest.get("source_snapshot", {}).get("complete")
+                or not self.analysis_manifest.get("analysis_environment_id")):
+            return {}
+        # A fingerprint can represent multiple occurrences in one file. Bind each
+        # decision to its own input, including coordinates and dependency metadata.
+        result = {
+            "analysis_reuse_key": str(key),
+            "finding_sha256": reuse_mod.decision_key(finding),
+        }
+        if finding.dependency is not None:
+            if self.dep_chain is None:
+                return {}
+            try:
+                advisory = self.dep_chain._advisory_for(finding, finding.dependency)
+                if not getattr(advisory, "usable", False):
+                    return {}
+                result["advisory_sha256"] = hashlib.sha256(json.dumps(
+                    dataclasses.asdict(advisory), sort_keys=True, default=str).encode()).hexdigest()
+                source = self.dep_chain._resolver._source_for(
+                    finding.dependency.ecosystem or "", finding.dependency.package,
+                    finding.dependency.installed_version or "")
+                if not source or not getattr(source, "complete", True):
+                    return {}
+                result["installed_source_sha256"] = hashlib.sha256(json.dumps(
+                    source, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            except Exception:  # noqa: BLE001 - missing provenance always disables reuse
+                return {}
+        return result
+
     def _triage_one(self, finding: Finding, timings: dict[str, float]) -> TriageRecord:
+        if records.recommends_update(finding, self.cfg.recommend_updates_without_assessment):
+            return records.update_recommended(finding, provider=self.provider_cfg.name)
         if finding.kind in {"weakness", "misconfiguration"} and finding.dependency is None:
             entry = (self.deployment.local_configuration(finding.code_context.file_path, finding.rule_id)
                      or self.deployment.handled_by_platform(finding.rule_id, sast=True))
@@ -339,6 +439,10 @@ class TriagePipeline:
             finding.kind == "business_logic"
             or review_policy.selected(finding.cwe, self.cfg.manual_review_cwes)
         )
+        if (not self.deps_roots and self.symbols is None and self.history is None
+                and not self.deployment.enabled and not manual_review
+                and (record := nginx_headers.report_only(finding, self.provider_cfg.name))):
+            return record
         if records.is_license(finding) and not manual_review:
             return records.license_risk(finding, provider=self.provider_cfg.name)
         # Opengrep pattern matches in the deployment scope go to the model.
@@ -369,6 +473,7 @@ class TriagePipeline:
                 routes=self.routes,
             )
 
+        self.sast_codeql.enrich(pkg, finding, self.source, self.cfg.max_evidence_chars, self.cfg.max_code_chars)
         authoritative_gov = postvalidation.is_authoritative_govulncheck(finding)
 
         if heur.hard_fp and not authoritative_gov and not confirm and not manual_review:
@@ -399,6 +504,8 @@ class TriagePipeline:
         prompt_kind = "dependency" if finding.dependency else None
         finding_kind = "dependency" if finding.dependency else finding.kind
         system, prompt = registry.render_system(finding.cwe, self.cfg.prompt_pack, self.stack_section, prompt_kind)
+        if nginx_headers.applies(finding):
+            system += "\n\n" + nginx_headers.GUIDANCE
         user = builder.render_for_prompt(pkg)
 
         base = {
@@ -431,19 +538,20 @@ class TriagePipeline:
         if self.dep_chain is not None and finding.dependency and not authoritative_gov:
             try:
                 advisory = self.dep_chain._advisory_for(finding, finding.dependency)
-            except Exception:  # noqa: BLE001 - a lookup failure only skips this check
+            except Exception:  # noqa: BLE001 - fall back to the normal dependency chain
                 advisory = None
             advisory_text = getattr(advisory, "text", "") or ""
             advisory_subject = "\n".join([getattr(advisory, "summary", "") or "",
                                           *(getattr(advisory, "import_paths", None) or []),
                                           *(getattr(advisory, "symbols", None) or [])])
-            if advisory_text and not manual_review and (reason := postvalidation.check_deployment_mismatch(
+            if advisory_text and (reason := postvalidation.check_deployment_mismatch(
                     finding, pkg, advisory_text=advisory_text, advisory_subject=advisory_subject,
                     deployment=self.deployment)):
                 return _deployment_closed(base, finding, reason)
             stage = time.monotonic()
             try:
-                chain = self.dep_chain.run(finding, codeql_findings=self._codeql_findings)
+                with timing.phase("dependency"):
+                    chain = self.dep_chain.run(finding, codeql_findings=self._codeql_findings)
             except Exception:
                 if _fatal_of(self.client) is not None:
                     raise
@@ -479,10 +587,10 @@ class TriagePipeline:
                 base["severity"] = finding.severity
                 dep_policy = self._dependency_policy(finding, chain)
                 sca_summary.priority, sca_summary.policy = dep_policy.priority, dep_policy.rule
-                if chain.closes and dep_policy.label == "false_positive" and not manual_review:
+                if chain.closes and dep_policy.label == "false_positive":
                     return records.dependency_closed(finding, chain, sca_summary,
                                                  provider=self.provider_cfg.name)
-                if not dep_policy.needs_model and not manual_review:
+                if not dep_policy.needs_model:
                     return records.dependency_decided(finding, chain, sca_summary, dep_policy,
                                                       provider=self.provider_cfg.name)
                 builder.apply_shipping(pkg, chain.shipping)
@@ -501,12 +609,12 @@ class TriagePipeline:
 
         if authorization_map := authmap.render(finding, self.deps_roots, self.routes, self.exposure):
             pkg.evidence_blocks.append(authorization_map)
-        if finding.dependency is None and not authoritative_gov:
-            if decision := fastpath.evaluate(finding, pkg, self.deps_roots):
-                record = fastpath.record(finding, decision, provider=self.provider_cfg.name)
-                record.symbol_context = list(pkg.symbol_context)
-                record.reachability = pkg.reachability
-                return record
+        if (finding.dependency is None and not authoritative_gov
+                and (decision := fastpath.evaluate(finding, pkg, self.deps_roots))):
+            record = fastpath.record(finding, decision, provider=self.provider_cfg.name)
+            record.symbol_context = list(pkg.symbol_context)
+            record.reachability = pkg.reachability
+            return record
         user = builder.render_for_prompt(pkg)
 
         if authoritative_gov:
@@ -549,7 +657,7 @@ class TriagePipeline:
 
         repaired = False
         responses = []
-        if self._walk.ready():
+        if self.cfg.code_walk_first and self._walk.ready():
             stage = time.monotonic()
             walk_key = _walk_key(finding)
             cached = self._walk_cache.get(walk_key) if walk_key else None
@@ -568,7 +676,10 @@ class TriagePipeline:
                     brief = codewalk.brief(finding, base.get("sca"))
                     if self._walk.retrieve(pkg, f"{brief}\n\n{codewalk.CODE_WALK_QUESTION}", responses, walk=True):
                         user = builder.render_for_prompt(pkg)
-                    if walk_key:
+                    if walk_key and not any(
+                        marker in text.lower() for text in [*pkg.context_notes, *pkg.code_facts, *pkg.evidence_blocks]
+                        for marker in ("incomplete", "truncated", "unreadable")
+                    ):
                         self._walk_cache[walk_key] = (
                             [b for b in pkg.evidence_blocks if b not in before_blocks],
                             [q for q in pkg.code_questions if q not in before_questions],
@@ -581,22 +692,26 @@ class TriagePipeline:
             timings["walk"] = time.monotonic() - stage
         stage = time.monotonic()
         try:
-            resp = self.client.complete(system, user, json_schema=VERDICT_SCHEMA)
+            with timing.phase("verdict"):
+                resp = self.client.complete(system, user, json_schema=VERDICT_SCHEMA)
             responses.append(resp)
             try:
                 raw_verdict = parse_verdict(resp.text)
             except SchemaError as schema_exc:
                 log.info("finding %s: schema repair round (%s)", finding.finding_id, str(schema_exc)[:120])
                 repair_user = (
-                    f"{user}\n\n## Correction required\n"
+                    f"{user}\n\n"
+                    "## Correction required\n"
                     f"Your previous answer failed schema validation.\n"
                     f"Previous answer:\n```json\n{resp.text[:4000]}\n```\n"
                     f"Validation errors:\n{str(schema_exc)[:1000]}\n\n"
-                    "Return the SAME verdict as one JSON object that satisfies the schema exactly: "
+                    "Check the proposed verdict and citations against the evidence above. "
+                    "Return the supported verdict as one JSON object that satisfies the schema exactly: "
                     "every required field present (including `evidence_class`), correct field names, "
                     "no extra fields anywhere."
                 )
-                resp = self.client.complete(system, repair_user, json_schema=VERDICT_SCHEMA)
+                with timing.phase("verdict_repair"):
+                    resp = self.client.complete(system, repair_user, json_schema=VERDICT_SCHEMA)
                 responses.append(resp)
                 raw_verdict = parse_verdict(resp.text)
                 repaired = True
@@ -635,7 +750,8 @@ class TriagePipeline:
                 }, ensure_ascii=False)
                 candidate_pkg = pkg.model_copy(deep=True)
                 if supports_tools(self.client):
-                    added = self._walk.retrieve(candidate_pkg, question, responses)
+                    turns = self.cfg.sast_retrieval_max_turns if finding.dependency is None else None
+                    added = self._walk.retrieve(candidate_pkg, question, responses, max_turns=turns)
                 else:
                     plan = self.client.complete(
                         registry.with_context(_CONTEXT_REQUEST_SYSTEM), question,
@@ -649,7 +765,8 @@ class TriagePipeline:
                 if not added:
                     break
                 user = builder.render_for_prompt(candidate_pkg)
-                resp = self.client.complete(system, user, json_schema=VERDICT_SCHEMA)
+                with timing.phase("verdict_after_retrieval"):
+                    resp = self.client.complete(system, user, json_schema=VERDICT_SCHEMA)
                 responses.append(resp)
                 raw_verdict = self._with_quotes(system, user, parse_verdict(resp.text), responses)
                 pkg.evidence_blocks = candidate_pkg.evidence_blocks
@@ -689,38 +806,25 @@ class TriagePipeline:
             verdict = postvalidation.settle_dependency_review(verdict, finding, sca_summary, overrides)
 
         challenge_note: str | None = None
+        challenge_details: dict = {}
         record_so_far = TriageRecord(**base, verdict=verdict, overrides=overrides, decided_by=decided_by)
         if verify_pass.should_challenge(record_so_far, self.cfg.verification):
             stage = time.monotonic()
-            result = verify_pass.challenge(
+            result = verify_pass.bounded_challenge(
                 self.client, pkg, verdict, user, self.cfg.verification,
                 self.cfg.post_validation.quote_match_threshold,
-                self.cfg.prompt_pack, self.stack_section,
+                self._walk, responses, self.cfg.prompt_pack, self.stack_section,
             )
-            objection = " ".join(x for x in (result.counterargument, result.why) if x).strip()
-            if not result.survives and not result.error and objection and self._walk.ready():
-                try:
-                    question = (f"{codewalk.brief(finding, base.get('sca'))}\n\n"
-                                f"A reviewer objects to the verdict `{verdict.verdict.value}`:\n"
-                                f"{objection[:1500]}\n\nFind in the code the lines that settle this "
-                                "objection, one way or the other: read the functions it says are unseen.")
-                    if self._walk.retrieve(pkg, question, responses):
-                        user = builder.render_for_prompt(pkg)
-                        result = verify_pass.challenge(
-                            self.client, pkg, verdict, user, self.cfg.verification,
-                            self.cfg.post_validation.quote_match_threshold,
-                            self.cfg.prompt_pack, self.stack_section,
-                        )
-                        overrides.append("challenge_walk: the objection was taken to the code "
-                                         "and the reviewer judged again with what the walk read")
-                except (LLMError, SchemaError, ValueError, TypeError, AttributeError) as exc:
-                    if _fatal_of(self.client) is not None:
-                        raise
-                    log.warning("walk for the challenge failed for %s: %s", finding.finding_id, exc)
             verdict, challenge_overrides, challenge_note = verify_pass.apply(
                 verdict, result, self.cfg.verification.mode,
                 downgrade_confirmed=(self.cfg.verification.downgrade_confirmed and not finding.dependency),
             )
+            challenge_details = {
+                "survives": result.survives, "claims": result.claims,
+                "unresolved": result.unresolved, "error": result.error,
+                "counterargument": result.counterargument, "why": result.why,
+                "grounded_quotes": [q.model_dump() for q in result.grounded_quotes],
+            }
             timings["challenge"] = time.monotonic() - stage
             if challenge_overrides:
                 overrides += challenge_overrides
@@ -735,6 +839,10 @@ class TriagePipeline:
             **base,
             trace=list(finding.trace),
             challenge_note=challenge_note,
+            challenge=challenge_details,
+            evidence_blocks=pkg.blocks(),
+            tool_evidence=pkg.tool_evidence,
+            context_notes=list(pkg.context_notes),
             verdict=verdict,
             original_verdict=raw_verdict if (outcome.changed or overrides) else None,
             overrides=overrides,
@@ -806,11 +914,10 @@ class TriagePipeline:
         if verdict.verdict is VerdictLabel.unknown or (verdict.evidence and not bare_reason):
             return verdict
         ask = (f"{user}\n\n## Correction required\n"
-               f"Your verdict `{verdict.verdict.value}` cites no evidence"
-               + (" and gives no reason" if bare_reason else "")
-               + ". A decisive verdict quotes, character for character, the lines of the material "
-                 "above that decide it, and says why. Return it again as one JSON object with "
-                 "`evidence` quotes and a `reason`. If no line of the material supports it, return "
+               f"Complete the evidence and reason for your verdict `{verdict.verdict.value}`. "
+                 "Cite the marked block_id with inclusive start_line/end_line offsets and an empty quote, "
+                 "or copy the exact source text. Explain what it proves. "
+                 "Return one JSON object. If no line of the material supports it, return "
                  "`unknown` with the question that would settle it.")
         try:
             resp = self.client.complete(system, ask, json_schema=VERDICT_SCHEMA)
@@ -824,9 +931,17 @@ class TriagePipeline:
         if (fatal := _fatal_of(self.client)) is not None:
             raise fatal
 
-    def run(self, findings: Iterable[Finding], *, progress=None, on_record=None) -> TriageRun:
+    def run(self, findings: Iterable[Finding], *, progress=None, on_record=None,
+            resume_records: Iterable[TriageRecord] = (), invalid_resume_ids: Iterable[str] = (),
+            last_http: Mapping[str, int] | None = None, hold_for_later: int = 0) -> TriageRun:
         """Triage every finding."""
         all_findings = list(findings)
+        requests_before = http_request_count(self.client)
+        from .sca import exploitable as exploitable_mod
+        from .sca import presence as presence_mod
+        presence_mod.reset_caches()
+        exploitable_mod._CORPUS.clear()
+        preparation_metrics: dict = {}
         if self.dep_chain is not None:
             self._codeql_findings = [
                 f for f in all_findings if (f.scanner or "").strip().lower() in {"codeql", "psalm"} and f.trace
@@ -838,17 +953,62 @@ class TriagePipeline:
         if scoped.excluded:
             log.info("scope filter excluded %d finding(s): %s", len(scoped.excluded), scoped.counts)
         items: Sequence[Finding] = scoped.kept
+        ready, reuse_counts = self._recover(items, resume_records, invalid_resume_ids)
+        pending_items = [f for f in items if f.finding_id not in ready]
         workers = max(1, min(self.cfg.max_workers, self.provider_cfg.concurrency))
-        if self.dep_chain is not None:
-            options = {}
-            if self.cfg.finding_token_limit:
-                self._finding_budgets = {
-                    f.finding_id: FindingBudget(self.cfg.finding_token_limit) for f in items if f.dependency}
-                options["finding_context"] = lambda f: self._finding_budgets[f.finding_id].active()
-            self.dep_chain.prepare(items, workers=workers, progress=_prepare_progress, **options)
+        completed_records: list[TriageRecord | None] = [None] * len(items)
+        done = 0
+
+        def publish(index: int, record: TriageRecord) -> None:
+            nonlocal done
+            completed_records[index] = record
+            done += 1
+            if on_record:
+                try:
+                    on_record(record)
+                except Exception:
+                    log.exception("could not journal %s", record.finding_id)
+            if progress:
+                progress(done, len(items))
+
+        # A later preparation or provider failure must not discard validated rows.
+        for index, finding in enumerate(items):
+            if finding.finding_id in ready:
+                publish(index, ready[finding.finding_id])
+
+        def individual_review(finding: Finding) -> bool:
+            return bool(
+                finding.finding_id in ready
+                or self.deployment.local_configuration(finding.code_context.file_path, finding.rule_id)
+                or self.deployment.handled_by_platform(finding.rule_id, sast=True)
+            )
+
+        plans = [(f, indices) for f, indices in nginx_headers.reviews(
+            items, self.source, self.cfg.max_code_chars, individual=individual_review
+        ) if f.finding_id not in ready]
+        # Spend a new allowance on jobs that have not yet had a turn, then
+        # on the oldest attempts. Only dispatch order changes. The report
+        # continues to use the original indices, including shared reviews.
+        if last_http and (self.provider_cfg.max_http_requests is not None or self.provider_cfg.budget_usd is not None):
+            pending_items.sort(key=lambda f: last_http.get(f.finding_id, 0))
+            plans.sort(key=lambda plan: last_http.get(plan[0].finding_id, 0))
+        budgets = {id(f): FindingBudget(self.cfg.finding_token_limit, timeout_s=self.cfg.finding_timeout_s)
+                   for f, _ in plans}
+        if self.provider_cfg.max_http_requests is not None:
+            allocation = RequestPlan(hold_for_later=hold_for_later)
+            check = self.cfg.verification
+            for finding, _ in plans:
+                kind = "dependency" if finding.dependency else finding.kind
+                allocation.register(budgets[id(finding)], review=check.enabled and (
+                    not check.challenge_kinds or kind in check.challenge_kinds))
+        if self.dep_chain is not None and pending_items:
+            options = {"finding_context": lambda f: budgets[id(f)].active()}
+            assess = [f for f in pending_items if not records.recommends_update(
+                f, self.cfg.recommend_updates_without_assessment)]
+            with timing.collecting({}, preparation_metrics), timing.phase("prepare"):
+                self.dep_chain.prepare(assess, workers=workers, progress=_prepare_progress, **options)
         self._raise_if_fatal()
-        records: list[TriageRecord | None] = [None] * len(items)
-        log.info("triaging %d finding(s) on %d worker(s)", len(items), workers)
+        log.info("triaging %d finding(s) on %d worker(s), reused %s", len(pending_items), workers, reuse_counts)
 
         in_flight: dict[str, float] = {}
         guard = threading.Lock()
@@ -857,14 +1017,18 @@ class TriagePipeline:
 
         def timed(finding: Finding) -> TriageRecord:
             """One finding, with the two lines that say which one is running and for how long."""
+            self._raise_if_fatal()
             started = time.monotonic()
             with guard:
                 in_flight[finding.finding_id] = started
             log.info("finding %s (%s) started", finding.finding_id,
                      finding.dependency.package if finding.dependency else finding.code_context.file_path)
+            budget = budgets[id(finding)]
             try:
-                record = self.triage_one(finding)
+                record = self.triage_one(finding, budget=budget)
             finally:
+                if budget.plan:
+                    budget.plan.finish(budget)
                 with guard:
                     in_flight.pop(finding.finding_id, None)
                     last_done[0] = time.monotonic()
@@ -895,45 +1059,54 @@ class TriagePipeline:
         watcher.start()
 
         pool = ThreadPoolExecutor(max_workers=workers)
+        interrupted = False
         try:
-            futures = {pool.submit(timed, f): i for i, f in enumerate(items)}
-            for done, future in enumerate(as_completed(futures), 1):
-                index = futures[future]
-                if getattr(self.client, "fatal_error", None) is not None:
+            futures = {pool.submit(timed, target): indices for target, indices in plans}
+            stopping = False
+            for future in as_completed(futures):
+                indices = futures[future]
+                first = items[indices[0]]
+                if not stopping and _fatal_of(self.client) is not None:
+                    # Preserve results that finished before the fatal response
+                    # but whose callbacks the main thread has not processed yet.
+                    stopping = True
                     for pending in futures:
                         pending.cancel()
-                    finished.set()
-                    self._raise_if_fatal()
+                if future.cancelled():
+                    continue
                 try:
-                    records[index] = future.result()
+                    reviewed = future.result()
                 except Exception as exc:
-                    log.exception("triage failed for %s", items[index].finding_id)
-                    records[index] = _error_record(items[index], self.provider_cfg, exc)
-                if on_record:
-                    try:
-                        on_record(records[index])
-                    except Exception:
-                        log.exception("could not journal %s", items[index].finding_id)
-                if progress:
-                    progress(done, len(items))
+                    if _fatal_of(self.client) is not None:
+                        continue
+                    log.exception("triage failed for %s", first.finding_id)
+                    reviewed = _error_record(first, self.provider_cfg, exc)
+                for index in indices:
+                    record = reviewed
+                    if len(indices) > 1:
+                        record = nginx_headers.member_record(reviewed, items[index], charge_review=index == indices[0])
+                    publish(index, record)
+            self._raise_if_fatal()
         except KeyboardInterrupt:
-            finished.set()
-            pool.shutdown(wait=False, cancel_futures=True)
+            interrupted = True
             raise
-        pool.shutdown()
-
-        finished.set()
+        finally:
+            finished.set()
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
 
         return TriageRun(
-            records=[r for r in records if r is not None] + scoped.excluded,
+            records=[r for r in completed_records if r is not None] + scoped.excluded,
             provider=self.provider_cfg.name,
             model=self.provider_cfg.model,
             prompt_pack=self.cfg.prompt_pack,
             deployment_config=self.deployment.config_path,
             deployment_config_sha256=self.deployment.config_sha256,
             scope_excluded=scoped.counts,
+            reuse=reuse_counts,
             spend_usd=float(getattr(self.client, "spend_usd", 0.0) or 0.0),
             model_calls=int(getattr(self.client, "calls", 0) or 0),
+            http_requests=http_request_count(self.client) - requests_before,
+            preparation_metrics=preparation_metrics,
         )
 
 
@@ -959,6 +1132,8 @@ def _walk_key(finding: Finding) -> tuple[str, ...] | None:
         finding.cwe or "",
         finding.code_context.file_path,
         str(finding.code_context.start_line or ""),
+        json.dumps([finding.source, finding.sink, finding.sanitizers,
+                    [step.model_dump(mode="json") for step in finding.trace]], sort_keys=True),
     )
 
 

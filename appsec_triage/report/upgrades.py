@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 from dataclasses import dataclass, field
 
+from ..automation import decision_status
 from ..models import TriageRecord, VerdictLabel
 
 _LICENSE = ("WOLFEE-LICENSE",)
@@ -85,19 +86,21 @@ def plan(records: list[TriageRecord]) -> list[UpgradeStep]:
     steps: dict[tuple[str, str], UpgradeStep] = {}
     for record in records:
         sca = record.sca
-        if sca is None or not sca.package or (record.rule_id or "").upper().startswith(_LICENSE):
+        if (record.decided_by == "scope" or sca is None or not sca.package
+                or (record.rule_id or "").upper().startswith(_LICENSE)):
             continue
         key = (sca.package.lower(), sca.installed_version)
         step = steps.setdefault(key, UpgradeStep(sca.package, sca.installed_version))
         advisory = (record.rule_id or record.finding_id.rsplit(":", 1)[-1]).upper()
+        label = record.verdict.verdict
+        if label is VerdictLabel.confirmed and advisory not in step.confirmed:
+            step.confirmed.append(advisory)
+        closed = label is VerdictLabel.false_positive and decision_status(record) == "automatic"
+        if not closed and advisory not in step.open:
+            step.open.append(advisory)
         if advisory in step.advisories:
             continue
         step.advisories.append(advisory)
-        label = record.verdict.verdict
-        if label is VerdictLabel.confirmed:
-            step.confirmed.append(advisory)
-        if label is not VerdictLabel.false_positive:
-            step.open.append(advisory)
         fixed = _parts(sca.fixed_in)
         if fixed is None:
             step.unfixed.append(advisory)
@@ -115,9 +118,9 @@ def summary(steps: list[UpgradeStep]) -> str:
     if not steps:
         return ""
     settled = sum(len(s.advisories) - len(s.unfixed) for s in steps if s.target)
-    open_ = sum(len(s.open) for s in steps if s.target)
-    return (f"план обновлений: {sum(1 for s in steps if s.target)} пакет(ов) закрывают {settled} находок "
-            f"зависимостей, из них открытых {open_}")
+    open_ = sum(len(set(s.open) & s.fixes.keys()) for s in steps if s.target)
+    return (f"план обновлений: пакетов с целевой версией {sum(1 for s in steps if s.target)}, "
+            f"бюллетеней с указанным исправлением {settled}, из них открытых {open_}")
 
 
 def render_html(steps: list[UpgradeStep]) -> str:
@@ -147,9 +150,9 @@ def render_html(steps: list[UpgradeStep]) -> str:
             f"<td>{e(s.target) if s.target else '—'}</td><td>{len(s.advisories)}</td><td>{open_cell}</td>"
             f"<td>{e(s.placement[:80])}</td><td>{'<br>'.join(note)}</td></tr>")
     return ("<h2 id=\"upgrade-plan\">План обновлений</h2>"
-            "<p class=\"sub\">Одно обновление пакета закрывает все его бюллетени: целевая версия — "
-            "наибольшая из версий с исправлением выше установленной. Открытые — подтверждённые и "
-            "нерешённые находки; закрытые тоже исчезнут из отчёта после обновления.</p>"
+            "<p class=\"sub\">Целевая версия — наибольшая из указанных версий с исправлением выше установленной. "
+            "Проверьте совместимость и повторите проверку после обновления. Предложения FP до завершения "
+            "ревью остаются открытыми.</p>"
             "<table><thead><tr><th>Пакет</th><th>Сейчас</th><th>Обновить до</th><th>Бюллетеней</th>"
             "<th>Открытых</th><th>Как пришёл</th><th>Заметки</th></tr></thead><tbody>"
             + "".join(rows) + "</tbody></table>")

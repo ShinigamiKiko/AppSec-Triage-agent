@@ -624,9 +624,11 @@ class RepositoryEvidence:
                     if lines is not None:
                         if line > len(lines):
                             self._note(pkg, "Requested line is outside the source file.")
-                        added = self._add(pkg, path, lines, line, line + 79) or added
-                        if len(lines) > line + 79:
-                            self._note(pkg, "Read window truncated to 80 lines.")
+                        count = request.get("count", 80)
+                        count = min(160, max(1, count)) if type(count) is int else 80
+                        added = self._add(pkg, path, lines, line, line + count - 1) or added
+                        if len(lines) > line + count - 1:
+                            self._note(pkg, f"Read window truncated to {count} lines.")
             elif action == "search":
                 pattern = request.get("pattern")
                 if not isinstance(pattern, str) or not pattern or len(pattern) > 512 or "\n" in pattern:

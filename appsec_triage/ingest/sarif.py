@@ -137,30 +137,40 @@ def _severity(rule: dict[str, Any], result: dict[str, Any]) -> Severity:
     return _LEVEL_TO_SEVERITY.get(level, Severity.unknown)
 
 
-def _trace(result: dict[str, Any]) -> tuple[list[TraceStep], str | None, str | None, list[str]]:
-    steps: list[TraceStep] = []
+def trace_locations(result: dict[str, Any]) -> list[dict]:
+    """Choose one reported path, preferring a thread ending at the reported site."""
+    primary = (result.get("locations") or [{}])[0]
+    target = (_uri(primary), _region(primary).get("startLine"), _region(primary).get("startColumn"))
+    first = []
     for flow in result.get("codeFlows") or []:
         for thread in flow.get("threadFlows") or []:
-            for loc in thread.get("locations") or []:
-                inner = loc.get("location") or {}
-                msg = (inner.get("message") or {}).get("text")
-                lowered = (msg or "").lower()
-                explicit_role = _flow_role(loc)
-                role = explicit_role or "step"
-                if explicit_role is None and any(h in lowered for h in _SOURCE_HINTS):
-                    role = "source"
-                elif explicit_role is None and any(h in lowered for h in _SANITIZER_HINTS):
-                    role = "sanitizer"
-                elif explicit_role is None and any(h in lowered for h in _SINK_HINTS):
-                    role = "sink"
-                steps.append(
-                    TraceStep(
-                        file_path=_uri(inner),
-                        line=_region(inner).get("startLine"),
-                        message=msg,
-                        role=role,  # type: ignore[arg-type]
-                    )
-                )
+            path = thread.get("locations") or []
+            if not path:
+                continue
+            last = path[-1].get("location") or {}
+            if (_uri(last), _region(last).get("startLine"), _region(last).get("startColumn")) == target:
+                return path
+            if not first:
+                first = path
+    return first
+
+
+def _trace(result: dict[str, Any]) -> tuple[list[TraceStep], str | None, str | None, list[str]]:
+    steps: list[TraceStep] = []
+    for loc in trace_locations(result):
+        inner = loc.get("location") or {}
+        msg = (inner.get("message") or {}).get("text")
+        lowered = (msg or "").lower()
+        role = _flow_role(loc) or _flow_role(inner)
+        if role is None:
+            role = "step"
+            if any(h in lowered for h in _SOURCE_HINTS):
+                role = "source"
+            elif any(h in lowered for h in _SANITIZER_HINTS):
+                role = "sanitizer"
+            elif any(h in lowered for h in _SINK_HINTS):
+                role = "sink"
+        steps.append(TraceStep(file_path=_uri(inner), line=_region(inner).get("startLine"), message=msg, role=role))
     if steps and not any(s.role != "step" for s in steps):
         steps[0].role = "source"
         steps[-1].role = "sink"

@@ -20,9 +20,13 @@ backoff_base_s: 1.0
 backoff_max_s: 30.0
 concurrency: 10
 
-# No hard spending ceiling: an exhausted budget must never decide security
-# coverage. Set a value only when the operator also monitors incomplete runs.
+# Stop new requests once accounted spend reaches this value. Pricing and
+# complete receipts are needed. In-flight requests can exceed the threshold.
+# Null is unlimited. Zero also blocks preflight.
 budget_usd: null
+# Per client/run, including retries, tools, challenge and preflight. Null is unlimited;
+# 0 permits no HTTP requests. Exhaustion leaves findings unresolved for review.
+max_http_requests: null
 pricing: {}
 
 # Provider-specific options, for example reasoning_effort or seed, belong here.

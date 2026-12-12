@@ -112,6 +112,16 @@ def _install_dependencies(target: Path) -> Path:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    try:
+        return _cmd_run(args)
+    finally:
+        if pool := getattr(args, "_warm_pool", None):
+            pool.shutdown(wait=True)
+        if symbols := getattr(args, "_prewarmed_symbols", None):
+            symbols.close()
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
     target = Path(args.target).resolve()
     original_target = target
     out = Path(args.out).resolve()
@@ -119,7 +129,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         from ...config import load_provider_config
         from ..common import node_modules_problem, preflight_provider
         provider_cfg = load_provider_config()
-        if problem := preflight_provider(provider_cfg):
+        args._preflight_usage = {}
+        if problem := preflight_provider(provider_cfg, usage=args._preflight_usage):
             print(f"error: {problem}", file=sys.stderr)
             return 2
         args._preflight_done = True
@@ -135,7 +146,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         relative = out.relative_to(target)
         scanner_tools.exclude_directory(relative.parts[0])
         print(f"→ каталог вывода {relative.parts[0]}/ внутри цели — исключён из скана", file=sys.stderr)
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ...config import load_lsp_config
+    from ...lsp.service import LSPService
+
+    lsp_cfg = load_lsp_config(getattr(args, "lsp_config", None))
+    if lsp_cfg.enabled and not getattr(args, "no_lsp", False):
+        symbols = LSPService(lsp_cfg, [target])
+        args._prewarmed_symbols = symbols
+        args._warm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lsp-warmup")
+        def warm():
+            for language in symbols.project_languages():
+                symbols.ensure_ready(language)
+        args._warm_future = args._warm_pool.submit(warm)
     if cmd_scan(argparse.Namespace(target=target, out=scan_dir, scanner=args.scanner)) != 0: return 1
+    if future := getattr(args, "_warm_future", None):
+        future.result()
     reports = [p for p in scan_dir.iterdir() if p.suffix in (".json", ".sarif") and p.name != "scan-manifest.json"]
     if not reports:
         print("error: scanners produced no readable report", file=sys.stderr)

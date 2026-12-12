@@ -16,6 +16,8 @@ def _triage_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--deployment-config", type=Path,
                    help="deployment contract for this job; omitted means unknown environment facts")
     p.add_argument("--workers", type=int)
+    p.add_argument("--baseline-report", type=Path, action="append",
+                   help="reuse completed FP decisions on exact input and analysis matches. Repeat for IDOR.")
     p.add_argument("--parallel-llm", type=int, default=None, metavar="N",
                    help="independent tool calls per finding at once "
                         "(default from pipeline.yaml; 1 = sequential)")
@@ -61,6 +63,13 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(resolve_symbols=None); b.add_argument("--scan-dir", type=Path)
     b.add_argument("--http-cassette", type=Path, help="pin SCA database lookups to this directory"); b.add_argument("--record", action="store_true", help="fill the cassette from the network instead of replaying it")
     b.set_defaults(func=bench.cmd_bench)
+    saved = sub.add_parser("score", help="evaluate saved triage decisions offline against a labelled corpus")
+    saved.add_argument("corpus", type=Path, help="labelled JSONL or a JSON map of SAST labels")
+    saved.add_argument("verdicts", type=Path, nargs="+", help="one or more saved JSONL verdict reports")
+    saved.add_argument("--target", type=float, default=80.0,
+                       help="minimum correct automatic share per group (default 80%%). Always report 80%% and 90%%.")
+    saved.add_argument("-o", "--out", type=Path, help="also save the JSON metrics to this file")
+    saved.set_defaults(func=bench.cmd_score)
     sc = sub.add_parser("scan", help="run the scanners against a source tree")
     sc.add_argument("target"); sc.add_argument("-s", "--scanner", action="append"); sc.add_argument("-o", "--out", default="out/scans"); sc.set_defaults(func=scan.cmd_scan)
     r = sub.add_parser("run", help="scan a source tree and triage the findings in one pass")
@@ -74,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=scan.cmd_run, install_deps=False)
     v = sub.add_parser("variants"); v.add_argument("verdicts"); v.add_argument("-f", "--findings"); v.add_argument("--source-root", action="append"); v.add_argument("-o", "--out"); v.set_defaults(func=reports.cmd_variants)
     q = sub.add_parser("queue"); q.add_argument("verdicts"); q.add_argument("-f", "--findings"); q.add_argument("-b", "--budget", type=float); q.add_argument("--no-cluster", action="store_true"); q.add_argument("--config", type=Path); q.add_argument("-o", "--out"); q.set_defaults(func=reports.cmd_queue)
+    q.add_argument("--also", type=Path, action="append", default=[], help="another verdict report from the same run")
     s = sub.add_parser("sbom"); s.add_argument("target"); s.add_argument("-o", "--out", required=True); s.add_argument("--sbom"); s.add_argument("--limit", type=int); s.set_defaults(func=scan.cmd_sbom)
     sub.add_parser("scanners").set_defaults(func=misc.cmd_scanners)
     sub.add_parser("providers").set_defaults(func=misc.cmd_providers)

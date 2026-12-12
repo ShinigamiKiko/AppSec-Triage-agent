@@ -22,8 +22,8 @@ from .resolve import VulnerableSymbol
 
 log = logging.getLogger(__name__)
 
-_SCHEMA = 1
-_CODE = ("resolve.py", "declarations.py", "resolve_cache.py")
+_SCHEMA = 2
+_CODE = ("resolve.py", "declarations.py", "resolve_cache.py", "registries.py")
 
 
 def directory() -> Path | None:
@@ -46,7 +46,7 @@ def _inputs_hash() -> str:
     return digest.hexdigest()
 
 
-def key(advisory, version: str, model: str, installed: bool) -> str:
+def key(advisory, version: str, model: str, installed: bool | str) -> str:
     try:
         material = dataclasses.asdict(advisory)
     except TypeError:
@@ -61,14 +61,18 @@ def _tuples(value):
 
 
 def load(cache_key: str) -> VulnerableSymbol | None:
-    folder = directory()
-    if folder is None:
-        return None
-    try:
-        data = json.loads((folder / f"{cache_key}.json").read_text(encoding="utf-8"))
-        return VulnerableSymbol(**{name: _tuples(value) for name, value in data.items()})
-    except (OSError, ValueError, TypeError):
-        return None
+    folders = [directory()]
+    if snapshot := os.environ.get("APPSEC_RESOLVE_SNAPSHOT"):
+        folders.append(Path(snapshot))
+    for folder in folders:
+        if folder is None:
+            continue
+        try:
+            data = json.loads((folder / f"{cache_key}.json").read_text(encoding="utf-8"))
+            return VulnerableSymbol(**{name: _tuples(value) for name, value in data.items()})
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
 
 
 def store(cache_key: str, symbol: VulnerableSymbol) -> None:

@@ -68,6 +68,7 @@ class ShippingFacts:
     declared: str = ""
     import_sites: list[str] = field(default_factory=list)
     via: list[str] = field(default_factory=list)
+    build_import_sites: list[str] = field(default_factory=list)
     image: ImageFacts = field(default_factory=ImageFacts)
     detail: str = ""
 
@@ -88,6 +89,8 @@ class ShippingFacts:
             lines.append(f"объявлен: {self.declared}")
         if self.import_sites:
             lines.append(f"импорт в рабочем коде: {', '.join(self.import_sites[:4])}")
+        if self.build_import_sites:
+            lines.append("импорт в сборке/тестах: " + ", ".join(self.build_import_sites[:6]))
         if self.via:
             lines.append(f"загружается через: {', '.join(self.via[:4])}")
         if self.image.detail:
@@ -247,31 +250,63 @@ class ProjectShipping:
             if self._sites is not None:
                 return self._sites
             sites: dict[str, list[tuple[str, int]]] = {}
-            count = 0
-            for parent, dirnames, filenames in os.walk(self.root):
-                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")
+            imports = {}
+            complete = True
+            def failed(error):
+                nonlocal complete
+                complete = False
+            for parent, dirnames, filenames in os.walk(self.root, onerror=failed):
+                if any((Path(parent) / d).is_symlink() for d in dirnames if d not in _SKIP_DIRS):
+                    complete = False
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
                                and not d.lower().startswith("appsec-out")]
                 for name in filenames:
                     path = Path(parent) / name
                     if path.suffix.lower() not in _JS_SUFFIXES:
                         continue
                     rel = path.relative_to(self.root).as_posix()
-                    if is_test(rel) or _BUILD_FILE.search(rel):
-                        continue
                     try:
-                        if path.stat().st_size > 600_000:
+                        if path.is_symlink() or path.stat().st_size > 600_000:
+                            complete = False
                             continue
                         text = path.read_text(encoding="utf-8", errors="replace")
                     except OSError:
+                        complete = False
                         continue
-                    count += 1
-                    for match in _SPEC.finditer(text):
-                        spec = match.group(1)
-                        if spec.startswith((".", "/", "@/", "~/", "#")):
-                            continue
-                        package = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
-                        sites.setdefault(package.lower(), []).append((rel, text.count("\n", 0, match.start()) + 1))
-            log.info("shipping: %d production source file(s), %d package(s) imported", count, len(sites))
+                    if (re.search(r"\b(?:import|require)\s*\(\s*[^'\"`\s]", text)
+                            or re.search(r"\b(?:import|require)\s*\(\s*`[^`]*\$\{", text)):
+                        complete = False
+                    imports[rel] = [(m.group(1), text.count("\n", 0, m.start()) + 1) for m in _SPEC.finditer(text)]
+            runtime = {rel for rel in imports if not is_test(rel) and not _BUILD_FILE.search(rel)}
+            runtime.update(self._server_entries())
+            pending = list(runtime)
+            while pending:
+                rel = pending.pop()
+                for spec, _ in imports.get(rel, []):
+                    if not spec.startswith("."):
+                        continue
+                    candidate = os.path.normpath(str(Path(rel).parent / spec)).replace("\\", "/")
+                    choices = [candidate, *(candidate + suffix for suffix in _JS_SUFFIXES),
+                               *(candidate + "/index" + suffix for suffix in _JS_SUFFIXES)]
+                    dependency = next((c for c in choices if c in imports), None)
+                    if dependency is None:
+                        complete = False
+                    if dependency and dependency not in runtime:
+                        runtime.add(dependency)
+                        pending.append(dependency)
+            build_sites = {}
+            for rel, specs in imports.items():
+                for spec, line in specs:
+                    if spec.startswith((".", "/", "@/", "~/", "#")):
+                        if spec.startswith(("@/", "~/", "#")):
+                            complete = False
+                        continue
+                    package = "/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/")[0]
+                    target = sites if rel in runtime else build_sites
+                    target.setdefault(package.lower(), []).append((rel, line))
+            self._build_sites = build_sites
+            self._scan_complete = complete
+            log.info("shipping: %d source files, production and build scopes checked; complete=%s", len(imports), complete)
             self._sites = sites
             return sites
 
@@ -356,6 +391,7 @@ class ProjectShipping:
 
         sites = self._scan()
         own = sites.get(package, [])
+        facts.build_import_sites = [f"{f}:{line}" for f, line in self._build_sites.get(package, [])]
         if own:
             facts.shipped = "runtime"
             facts.import_sites = [f"{f}:{l}" for f, l in own[:6]]
@@ -365,6 +401,9 @@ class ProjectShipping:
                                 + ("бандлер вшивает его в сборку" if self.bundler else "в рантайме он нужен"))
             return facts
 
+        if not self._scan_complete:
+            facts.detail = "INCOMPLETE shipping search: unreadable/oversized source or unresolved dynamic imports"
+            return facts
         roots = set(self.graph.roots_of(package)) if self.graph is not None else set()
         loaded = sorted(r for r in roots if r in sites)
         started = sorted(r for r in roots if r in self._start_bins())
@@ -401,5 +440,6 @@ class ProjectShipping:
         if facts.scope == "runtime" or facts.declared == "dependencies":
             facts.shipped, facts.where = "runtime", "server"
         elif facts.scope == "dev" or facts.declared == "devDependencies":
-            facts.shipped = "image_only" if self.image.tree == "full" else "build_only"
+            facts.shipped = ("image_only" if self.image.tree == "full" else
+                             "build_only" if self.image.tree in {"production", "none"} else "unknown")
         return facts

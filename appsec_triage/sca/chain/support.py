@@ -379,9 +379,14 @@ class ChainSupport:
 
         def compute():
             stored_key = None
-            if resolve_cache.directory() is not None:
-                installed = bool(self._resolver._source_for(
-                    getattr(advisory, "ecosystem", "") or "", getattr(advisory, "package", "") or "", version))
+            import os
+            import hashlib
+            import json
+            if resolve_cache.directory() is not None or os.environ.get("APPSEC_RESOLVE_SNAPSHOT"):
+                files = self._resolver._source_for(
+                    getattr(advisory, "ecosystem", "") or "", getattr(advisory, "package", "") or "", version)
+                installed = (hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+                             if files and getattr(files, "complete", True) else False)
                 stored_key = resolve_cache.key(advisory, version, getattr(self._client, "model", "") or "",
                                                installed)
                 stored = resolve_cache.load(stored_key)

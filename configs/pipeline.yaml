@@ -8,11 +8,17 @@ max_code_chars: 4000
 max_trace_steps: 12
 max_evidence_chars: 32000
 context_retrieval_rounds: 1
-code_walk_first: true
+# Paid tool turns for a SAST follow-up. Independent local reads can share one turn.
+sast_retrieval_max_turns: 2
+code_walk_first: false
 max_tool_calls: 20
 # Per-finding ceiling for all model calls, tool turns, retries and validation.
 # A job may override this explicitly, but the default must remain bounded.
 finding_token_limit: 1000000
+finding_timeout_s: 900
+stalled_tool_calls: 3
+tool_history_keep_turns: 2
+recommend_updates_without_assessment: true
 build_untrusted_input: true
 parallel_llm: 1
 slow_finding_seconds: 900
@@ -35,6 +41,9 @@ verification:
   challenge_closures_above_consequence: 26
   challenge_kinds: [weakness, dependency, misconfiguration, business_logic]
   downgrade_confirmed: true
+  max_claims: 3
+  max_tool_calls: 5
+  max_turns: 2
 
 queue:
   enabled: true
@@ -44,6 +53,7 @@ queue:
 
 scope:
   enabled: true
+  exclude_vendored_github_workflows: true
   exclude_rules: []
   exclude_paths: []
   only_cwes: []

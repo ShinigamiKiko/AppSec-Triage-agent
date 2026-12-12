@@ -6,13 +6,14 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-from ..calibration import DATAFLOW_CLEARABLE_SIGNALS, calibrate
+from ..calibration import DATAFLOW_CLEARABLE_SIGNALS, calibrate, cites_codeql_sink, has_independent_citations
 from ..config import PostValidationConfig
 from ..consequence import weight as consequence_weight
 from ..models import EvidenceClass, EvidencePackage, Finding, Severity, Verdict, VerdictLabel
 
 _WS = re.compile(r"\s+")
 _LINE_GUTTER = re.compile(r"^[ \t]*\d+[ \t]*\|[ \t]?", re.MULTILINE)
+_CITATION_OFFSET = re.compile(r"^@\d+ ", re.MULTILINE)
 
 AUTO_APPLY_CONFIDENCE = 0.86
 FP_CLOSURE_CONFIDENCE = 0.90
@@ -20,28 +21,10 @@ LOWER_SEVERITY_FP_CONFIDENCE = 0.80
 
 _INPUT_DATAFLOW_CWES = {
     "CWE-22", "CWE-23", "CWE-77", "CWE-78", "CWE-79", "CWE-88", "CWE-89", "CWE-90",
-    "CWE-91", "CWE-94", "CWE-95", "CWE-98", "CWE-434", "CWE-502", "CWE-601", "CWE-611",
+    "CWE-91", "CWE-94", "CWE-95", "CWE-98", "CWE-117", "CWE-434", "CWE-502", "CWE-601", "CWE-611",
     "CWE-639", "CWE-643", "CWE-917", "CWE-918", "CWE-943", "CWE-1236",
 }
 
-
-_ARGUES_FALSE_POSITIVE = re.compile(
-    r"(not an? (real|genuine|actual) (credential|secret|password|vulnerability|issue)"
-    r"|is (clearly )?an? (default )?placeholder"
-    r"|not an? (actual|exploitable) (vulnerability|issue|risk)"
-    r"|no (real )?security (impact|risk|implication)"
-    r"|this is a false.?positive"
-    r"|harmless (here|in this context)"
-    r"|poses no risk)",
-    re.IGNORECASE,
-)
-_ARGUES_CONFIRMED = re.compile(
-    r"(is an? (real|genuine|confirmed|exploitable) (vulnerability|credential|secret)"
-    r"|attacker (can|could) (exploit|control|inject)"
-    r"|this is exploitable"
-    r"|remote code execution is possible)",
-    re.IGNORECASE,
-)
 
 
 @dataclass(slots=True)
@@ -156,8 +139,9 @@ def apply_govulncheck_gate(
         return baseline, [f"{prefix}: model did not explicitly refute the finding"]
 
     haystack = pkg.quotable_text()
-    grounded = bool(candidate.evidence) and all(
-        e.quote in haystack and len(e.quote.strip()) >= 4 for e in candidate.evidence
+    citations = [e.resolve(pkg) for e in candidate.evidence]
+    grounded = bool(citations) and all(
+        e.quote in haystack and len(e.quote.strip()) >= 4 for e in citations
     )
     reason = f"{candidate.reason} {candidate.confidence_rationale}".strip()
     contradiction = len(candidate.reason.strip()) >= 20 and bool(
@@ -174,6 +158,7 @@ def apply_govulncheck_gate(
         ]
     accepted = candidate.model_copy(
         update={
+            "evidence": citations,
             "reason": f"{candidate.reason.strip()} [govulncheck baseline refuted by grounded package evidence]",
             "requires_human_review": candidate.requires_human_review,
         }
@@ -182,7 +167,7 @@ def apply_govulncheck_gate(
 
 
 def _norm(s: str) -> str:
-    return _WS.sub(" ", _LINE_GUTTER.sub("", s)).strip().lower()
+    return _WS.sub(" ", _LINE_GUTTER.sub("", _CITATION_OFFSET.sub("", s))).strip()
 
 
 def quote_is_grounded(quote: str, haystack: str, threshold: float) -> bool:
@@ -190,6 +175,11 @@ def quote_is_grounded(quote: str, haystack: str, threshold: float) -> bool:
     q, h = _norm(quote), _norm(haystack)
     if len(q) < 4:
         return False
+    if q in h:
+        return True
+    if threshold >= 1.0:
+        return False
+    q, h = q.lower(), h.lower()
     if q in h:
         return True
     window = len(q)
@@ -231,15 +221,6 @@ def _specific_closure_path(result: Verdict, pkg: EvidencePackage) -> bool:
     )
 
 
-def _resolver_verified(pkg: EvidencePackage) -> bool:
-    if pkg.symbol_context:
-        return True
-    if any(fact.startswith(("lsp_find", "lsp_definition", "lsp_references", "lsp_callers"))
-           for fact in pkg.code_facts):
-        return True
-    return bool(pkg.reachability and pkg.repository_code_collected)
-
-
 def _fp_confidence_threshold(finding: Finding, advisory_cvss_score: float | None) -> float:
     if finding.dependency is not None:
         scores = [score for score in (finding.dependency.cvss_score, advisory_cvss_score) if score is not None]
@@ -256,14 +237,16 @@ def _closure_gate_failure(result: Verdict, pkg: EvidencePackage, min_confidence:
     if result.confidence < min_confidence:
         return f"evidence confidence {result.confidence:.2f} is below {min_confidence:.2f}"
     grounded = [quote for quote in result.evidence if quote.grounded]
-    if len(grounded) < 2:
+    if not has_independent_citations(grounded, pkg):
         return "fewer than two independent grounded evidence quotes"
     opposing = [signal.name for signal in pkg.heuristic_signals if signal.direction == "toward_confirmed"]
     if opposing:
         return "contradictory deterministic signals: " + ", ".join(opposing)
     if not _specific_closure_path(result, pkg):
         return "no exact sink, route or sanitizer was identified"
-    if not _resolver_verified(pkg):
+    if not pkg.resolver_verified and not cites_codeql_sink(result, pkg):
+        if pkg.codeql_sink_code:
+            return "cite the verified CodeQL sink line and the separate code that refutes the flow"
         return "neither LSP nor framework resolver confirmed the path"
     return ""
 
@@ -438,20 +421,22 @@ def validate(
     *,
     advisory_cvss_score: float | None = None,
 ) -> ValidationOutcome:
+    result = verdict.model_copy(update={"evidence": [quote.resolve(pkg) for quote in verdict.evidence]})
     if not cfg.enabled:
-        return ValidationOutcome(verdict, [])
+        return ValidationOutcome(result, [])
 
     overrides: list[str] = []
-    result = verdict
     haystack = pkg.quotable_text()
 
     if cfg.require_evidence_quotes:
         checked = [
+            e if e.block_id else
             e.model_copy(update={"grounded": quote_is_grounded(e.quote, haystack, cfg.quote_match_threshold)})
             for e in result.evidence
         ]
         grounded = [e for e in checked if e.grounded]
         ungrounded = [e for e in checked if not e.grounded]
+        result = result.model_copy(update={"evidence": checked})
 
         if not result.evidence and result.verdict is not VerdictLabel.unknown:
             overrides.append("no_evidence: a decisive verdict was returned without a single quote")
@@ -497,7 +482,7 @@ def validate(
         checked = []
         ungrounded_steps = 0
         for step in result.dataflow:
-            grounded = True
+            grounded = False
             if step.code:
                 grounded = quote_is_grounded(step.code, haystack, cfg.quote_match_threshold)
             elif step.location:
@@ -532,20 +517,8 @@ def validate(
             update={"missing_information": ["model abstained without naming what it lacked"]}
         )
 
-    prose = f"{result.reason} {result.confidence_rationale}"
-    if result.verdict is VerdictLabel.confirmed and (m := _ARGUES_FALSE_POSITIVE.search(prose)):
-        overrides.append(
-            f"contradictory_rationale: verdict is `confirmed` but the explanation argues the opposite "
-            f"({m.group(0)!r})"
-        )
-        result = _to_unknown(result)
-    elif result.verdict is VerdictLabel.false_positive and (m := _ARGUES_CONFIRMED.search(prose)):
-        overrides.append(
-            f"contradictory_rationale: verdict is `false_positive` but the explanation argues the opposite "
-            f"({m.group(0)!r})"
-        )
-        result = _to_unknown(result)
-
+    # Contradictions are evaluated on structured dataflow and grounded evidence.
+    # A phrase describing an attack, especially under negation, is not a fact.
     if result.verdict is VerdictLabel.confirmed and finding.dependency is None and (
             clean := _clean_end(result.dataflow)):
         overrides.append(

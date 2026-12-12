@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -274,7 +275,12 @@ class CodeQLScanner(Scanner):
                 continue
             if lang := _CODEQL_LANGS.get(path.suffix.lower()):
                 counts[lang] += 1
-        return [lang for lang, _ in counts.most_common()]
+        ecosystems = {s.strip().lower() for s in os.environ.get("APPSEC_ECOSYSTEMS", "").split(",") if s.strip()}
+        mapping = {"npm": "javascript", "go": "go", "pypi": "python", "maven": "java",
+                   "nuget": "csharp", "cargo": "rust", "ruby": "ruby"}
+        wanted = {mapping[e] for e in ecosystems if e in mapping}
+        # A single runtime or CI file can be security-relevant; do not use a file-count threshold.
+        return [lang for lang, _ in counts.most_common() if not ecosystems or lang in wanted]
 
 
     MANIFEST = ".codeql-databases.json"
@@ -293,8 +299,17 @@ class CodeQLScanner(Scanner):
         except (OSError, ValueError):
             return {}
         found = {}
-        for language, where in (recorded or {}).items():
+        if not isinstance(recorded, dict):
+            return {}
+        for language, where in recorded.items():
+            if not isinstance(where, str):
+                continue
             path = Path(where)
+            # Scan artifacts may have moved from the CI container to another host.
+            if language in _CODEQL_LANGS.values():
+                local = cls.database_dir(Path(out_dir), language)
+                if (local / "codeql-database.yml").is_file():
+                    path = local
             if (path / "codeql-database.yml").is_file():
                 found[str(language)] = path
         return found
@@ -354,7 +369,8 @@ class CodeQLScanner(Scanner):
 
     def _run_phase(self, phase: str, argv: list[str]) -> str | None:
         try:
-            proc = subprocess.run(
+            from ..sca.codeql_reach import run_codeql
+            proc = run_codeql(
                 argv, capture_output=True, text=True,
                 timeout=self.cfg.timeout_s, encoding="utf-8", errors="replace",
                 check=False,
@@ -372,12 +388,14 @@ class CodeQLScanner(Scanner):
                      notes: list[str] | None = None) -> str | None:
         """Create a database for one language and analyze it into `part`."""
         from ..sca.codeql_reach import model_flags, packs_flag
+        from ..resources import codeql_flags
 
         db_dir = self.database_dir(out_dir, language)
         shutil.rmtree(db_dir, ignore_errors=True)
         create = [
             exe, "database", "create", str(db_dir),
             f"--language={language}", f"--source-root={target}", "--overwrite",
+            *codeql_flags(),
         ]
         if err := self._run_phase("database create", create):
             return err
@@ -391,6 +409,7 @@ class CodeQLScanner(Scanner):
             return [
                 exe, "database", "analyze", str(db_dir), *queries,
                 "--format=sarif-latest", f"--output={part}",
+                *codeql_flags(),
                 *(models or [packs_flag()]),
             ]
 

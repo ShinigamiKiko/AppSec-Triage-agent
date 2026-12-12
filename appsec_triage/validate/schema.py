@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import re
 from typing import Any
 
 from pydantic import ValidationError
 
+from ..llm.base import load_model_json
 from ..models import Verdict
 
 VERDICT_SCHEMA: dict[str, Any] = {
@@ -98,24 +97,22 @@ VERDICT_SCHEMA: dict[str, Any] = {
         "evidence": {
             "type": "array",
             "description": (
-                "The lines your verdict rests on. `quote` is copied character-for-character "
-                "from the input and is checked against it; `why` is your explanation of what "
-                "that line proves. A description in `quote` fails verification and costs you "
-                "the verdict."
+                "Cite a marked evidence block by ID and inclusive 1-based offsets within it. "
+                "Leave quote empty for references. Otherwise supply exact text from the input. "
+                "Explain the fact established by each citation in why."
             ),
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["quote", "why"],
+                "required": ["quote", "why", "block_id", "start_line", "end_line"],
                 "properties": {
                     "quote": {
                         "type": "string",
-                        "description": (
-                            "VERBATIM text from the input above. Copy it, do not describe it. "
-                            "Right: \"$cmd = shell_exec( 'ping  ' . $target );\". "
-                            "Wrong: \"user input is concatenated into a shell command\"."
-                        ),
+                        "description": "Empty for a block reference, otherwise verbatim source text.",
                     },
+                    "block_id": {"type": ["string", "null"], "description": "Use null for a verbatim citation."},
+                    "start_line": {"type": ["integer", "null"], "minimum": 1},
+                    "end_line": {"type": ["integer", "null"], "minimum": 1},
                     "why": {
                         "type": "string",
                         "description": "What this line establishes. Prose goes here.",
@@ -137,73 +134,46 @@ VERDICT_SCHEMA: dict[str, Any] = {
     },
 }
 
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
-
 
 class SchemaError(ValueError):
     pass
 
 
-def _salvage(text: str) -> str:
-    """Recover the JSON object from a model that wrapped or prefaced it."""
-    if m := _FENCE.search(text):
-        return m.group(1).strip()
-    start = text.find("{")
-    if start == -1:
-        raise SchemaError(f"no JSON object in response: {text[:200]!r}")
-    depth, in_str, esc = 0, False, False
-    for i, ch in enumerate(text[start:], start):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : i + 1]
-    raise SchemaError(f"unbalanced JSON object in response: {text[:200]!r}")
-
-
-_BAD_ESCAPE = re.compile(r'\\(?![\\/"bfnrtu])')
-
-
-def _fix_escapes(text: str) -> str:
-    """Double any backslash that is not the start of a valid JSON escape."""
-    return _BAD_ESCAPE.sub(r"\\\\", text)
-
-
 def parse_verdict(text: str) -> Verdict:
-    raw = text.strip()
     try:
-        return _build(json.loads(raw))
-    except json.JSONDecodeError:
-        pass
-
-    for repair in (_salvage(raw), _fix_escapes(raw), _fix_escapes(_salvage(raw))):
-        try:
-            data = json.loads(repair)
-        except json.JSONDecodeError:
-            continue
-        return _build(data)
-
-    raise SchemaError(f"response is not valid JSON after repair: {raw[:300]!r}")
+        data = load_model_json(text)
+    except ValueError as exc:
+        raise SchemaError(str(exc)) from None
+    return _build(data)
 
 
 def _build(data: object) -> Verdict:
-
     if not isinstance(data, dict):
         raise SchemaError(f"expected a JSON object, got {type(data).__name__}")
 
-    if isinstance(data.get("verdict"), str):
-        data["verdict"] = data["verdict"].strip().lower()
+    fields = {}
+    for key, value in data.items():
+        name = key.strip().lower()
+        if name in VERDICT_SCHEMA["properties"]:
+            if name in fields:
+                raise SchemaError(f"ambiguous verdict field: {name}")
+            fields[name] = value
+    data = fields
+    if isinstance(data.get("confidence"), bool):
+        raise SchemaError("confidence must be a number")
+    review = data.get("requires_human_review")
+    if review is None:
+        data["requires_human_review"] = True
+    elif isinstance(review, str) and review.strip().lower() in {"true", "false"}:
+        data["requires_human_review"] = review.strip().lower() == "true"
+    elif not isinstance(review, bool):
+        raise SchemaError("requires_human_review must be a boolean")
+    for key in ("reason", "confidence_rationale"):
+        if data.get(key) is None:
+            data[key] = ""
+    for key in ("verdict", "impact", "exploitability"):
+        if isinstance(data.get(key), str):
+            data[key] = data[key].strip().lower() or None
     if isinstance(data.get("evidence_class"), str):
         data["evidence_class"] = data["evidence_class"].strip().upper()
     if isinstance(data.get("evidence"), list):
@@ -238,6 +208,8 @@ def _build(data: object) -> Verdict:
                 if key not in step_keys:
                     del raw_step[key]
             raw_step.setdefault("order", i)
+            if raw_step.get("explanation") is None:
+                raw_step["explanation"] = ""
             role = str(raw_step.get("role", "propagation")).strip().lower()
             raw_step["role"] = role if role in ("source", "propagation", "sanitizer", "sink") else "propagation"
         data["dataflow"] = steps
@@ -252,13 +224,19 @@ def _build(data: object) -> Verdict:
         kind = str(sym.get("kind", "api_call")).strip().lower()
         valid = VERDICT_SCHEMA["properties"]["vulnerable_symbol"]["properties"]["kind"]["enum"]
         sym["kind"] = kind if kind in valid else "api_call"
+        if sym.get("why") is None:
+            sym["why"] = ""
         if not sym.get("name"):
             data["vulnerable_symbol"] = None
     if isinstance(data.get("evidence"), list):
         data["evidence"] = [
-            {"quote": e["quote"], "why": str(e.get("why") or e.get("explanation") or "")}
+            {
+                **{k: e[k] for k in ("block_id", "start_line", "end_line") if k in e},
+                "quote": e.get("quote") or "",
+                "why": str(e.get("why") or e.get("explanation") or ""),
+            }
             for e in data["evidence"]
-            if isinstance(e, dict) and e.get("quote")
+            if isinstance(e, dict) and (e.get("quote") or e.get("block_id"))
         ]
     if not data.get("evidence") and isinstance(data.get("dataflow"), list):
         seen: set[str] = set()
@@ -267,14 +245,16 @@ def _build(data: object) -> Verdict:
             for step in data["dataflow"]
             if isinstance(code := step.get("code"), str) and code.strip() and not (code in seen or seen.add(code))
         ]
-    data.setdefault("requires_human_review", True)
-    data.setdefault("reason", "")
-    allowed = set(VERDICT_SCHEMA["properties"])
-    data = {k: v for k, v in data.items() if k in allowed}
-
     try:
         parsed = Verdict.model_validate(data)
         parsed.dataflow.sort(key=lambda step: step.order)
         return parsed
     except ValidationError as exc:
-        raise SchemaError(f"verdict failed schema validation: {exc}") from exc
+        # This message is logged and included in the repair request. Never echo
+        # the values submitted by the provider or an arbitrary metadata key.
+        problems = exc.errors(include_url=False, include_context=False, include_input=False)
+        detail = ", ".join(
+            f"{problem['loc'][0] if problem['loc'] else 'verdict'}: {problem['type']}"
+            for problem in problems[:6]
+        )
+        raise SchemaError(f"verdict failed schema validation: {detail}") from None

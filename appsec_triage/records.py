@@ -18,11 +18,40 @@ from .models import (
     EvidenceClass,
     EvidenceQuote,
     Finding,
+    SCASummary,
     TriageRecord,
     Verdict,
     VerdictLabel,
     VulnerableSymbol,
 )
+
+
+def update_recommended(finding: Finding, *, provider: str) -> TriageRecord:
+    """An upgrade task is independent of an assessment of exploitability."""
+    dep = finding.dependency
+    reason = f"Рекомендовано обновить {dep.package} до {dep.upgrade_target}; применимость CVE не оценивалась."
+    return TriageRecord(
+        finding_id=finding.finding_id, cwe=finding.cwe, severity=finding.severity,
+        rule_id=finding.rule_id, kind="dependency", file_path=finding.code_context.file_path,
+        start_line=finding.code_context.start_line, fingerprint=reuse_mod.fingerprint(finding),
+        applicability_assessed=False, recommendation=reason, decided_by="policy", provider=provider,
+        sca=SCASummary(package=dep.package, installed_version=dep.installed_version or "",
+                       fixed_in=dep.upgrade_target, outcome="update_recommended", outcome_note=reason,
+                       policy="update_without_assessment", open_question="Применимость CVE не оценивалась."),
+        verdict=Verdict(verdict=VerdictLabel.unknown, evidence_class=EvidenceClass.insufficient_context,
+                        confidence=0.0, reason=reason, requires_human_review=True,
+                        missing_information=["Применимость не оценивалась по политике обновлений."],
+                        blocking_question="Если обновление отклоняется, требуется оценить применимость CVE."),
+    )
+
+
+def recommends_update(finding: Finding, enabled: bool) -> bool:
+    from .models import Severity
+
+    dep = finding.dependency
+    return bool(enabled and dep and dep.upgrade_target
+                and finding.severity in {Severity.low, Severity.medium}
+                and (dep.cvss_score is None or dep.cvss_score < 7.0))
 
 def dependency_closed(finding: Finding, result, sca, *, provider: str) -> TriageRecord:
     """Closed by the dependency chain on a checked fact, without a verdict call."""

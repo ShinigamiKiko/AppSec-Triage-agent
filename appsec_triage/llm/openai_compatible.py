@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import json
 
-from .base import BaseHTTPClient, LLMError, LLMTruncated, ToolCall, ToolTurn, _UnparsableReply, tool_arguments
+from .base import (
+    BaseHTTPClient,
+    LLMError,
+    LLMRetryableError,
+    LLMTruncated,
+    ToolCall,
+    ToolTurn,
+    _UnparsableReply,
+    response_usage,
+    tool_arguments,
+)
 
 
 class OpenAICompatibleClient(BaseHTTPClient):
@@ -45,29 +55,45 @@ class OpenAICompatibleClient(BaseHTTPClient):
                     "\n\n## Output contract\n"
                     "Respond with one JSON object that validates against this JSON Schema. "
                     "Use exactly these field names, include every required field, and add no others:\n"
-                    + json.dumps(json_schema, ensure_ascii=False)
+                    + json.dumps(json_schema, ensure_ascii=False, separators=(",", ":"))
                 )
             elif "json" not in (system + user).lower():
                 payload["messages"][0]["content"] += "\n\nRespond with one JSON object."
         return "/chat/completions", payload
 
-    def _parse(self, body: dict) -> tuple[str, int | None, int | None]:
-        choices = body.get("choices") or []
-        if not choices:
-            raise LLMError(f"{self.name}: response had no choices: {str(body)[:300]}")
+    def _message(self, body: dict) -> dict:
+        """Validate the shared chat envelope without echoing provider-controlled text."""
+        if body.get("error"):
+            raise LLMError(f"{self.name}: provider returned an error")
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LLMRetryableError(f"{self.name}: response had no usable choices")
         choice = choices[0]
-        message = choice.get("message") or {}
-        text = message.get("content") or ""
-        if choice.get("finish_reason") == "length":
+        finish = choice.get("finish_reason")
+        message = choice.get("message")
+        if finish in ("content_filter", "refusal", "safety", "blocked") or (
+            isinstance(message, dict) and message.get("refusal")
+        ):
+            raise LLMError(f"{self.name}: provider refused the completion")
+        if finish == "length":
             raise LLMTruncated(f"{self.name}: response truncated at max_tokens={self._max_tokens()}")
-        reasoning = message.get("reasoning_content") or ""
-        if not text.strip() and reasoning.strip():
+        if not isinstance(message, dict):
+            raise LLMRetryableError(f"{self.name}: response had no usable message")
+        if message.get("content") is not None and not isinstance(message["content"], str):
+            raise LLMRetryableError(f"{self.name}: expected text in the assistant message")
+        return message
+
+    def _parse(self, body: dict) -> tuple[str, int | None, int | None]:
+        message = self._message(body)
+        text = message.get("content") or ""
+        reasoning = message.get("reasoning_content")
+        if not text.strip() and isinstance(reasoning, str) and reasoning.strip():
             raise _UnparsableReply(
-                f"{self.name}: модель вернула только рассуждение ({len(reasoning)} симв.), "
-                f"ответ пуст, finish_reason={choice.get('finish_reason')!r}"
+                f"{self.name}: модель вернула только рассуждение ({len(reasoning)} симв.), ответ пуст"
             )
-        usage = body.get("usage") or {}
-        return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if not text.strip():
+            raise _UnparsableReply(f"{self.name}: пустой ответ")
+        return text, *response_usage(body)
 
     def _tool_payload(self, messages: list[dict], tools: list[dict]) -> tuple[str, dict]:
         payload = self._base_payload(messages)
@@ -75,30 +101,31 @@ class OpenAICompatibleClient(BaseHTTPClient):
         return "/chat/completions", payload
 
     def _tool_parse(self, body: dict) -> ToolTurn:
-        choices = body.get("choices") or []
-        if not choices:
-            raise LLMError(f"{self.name}: response had no choices: {str(body)[:300]}")
-        choice = choices[0]
-        message = choice.get("message") or {}
-        if choice.get("finish_reason") == "length":
-            raise LLMTruncated(f"{self.name}: response truncated at max_tokens={self._max_tokens()}")
-        raw_calls = [item for item in (message.get("tool_calls") or []) if isinstance(item, dict)]
+        message = self._message(body)
+        raw_calls = message.get("tool_calls") or []
+        if not isinstance(raw_calls, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("function"), dict)
+            or not isinstance(item["function"].get("name"), str) or not item["function"]["name"].strip()
+            for item in raw_calls
+        ):
+            raise LLMRetryableError(f"{self.name}: malformed tool call envelope")
+        text = message.get("content") or ""
+        if not raw_calls and not text.strip():
+            raise LLMRetryableError(f"{self.name}: empty assistant turn")
         calls = [
             ToolCall(
                 id=str(item.get("id") or f"call_{index}"),
-                name=str((item.get("function") or {}).get("name") or ""),
-                arguments=tool_arguments((item.get("function") or {}).get("arguments")),
+                name=item["function"]["name"],
+                arguments=tool_arguments(item["function"].get("arguments")),
             )
             for index, item in enumerate(raw_calls)
         ]
-        text = message.get("content") or ""
         echo: dict = {"role": "assistant", "content": text}
         if raw_calls:
             echo["tool_calls"] = raw_calls
         if isinstance(message.get("reasoning_content"), str):
             echo["reasoning_content"] = message["reasoning_content"]
-        usage = body.get("usage") or {}
-        return ToolTurn(text, calls, echo, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        return ToolTurn(text, calls, echo, *response_usage(body))
 
     def tool_result_message(self, call: ToolCall, content: str) -> dict:
         return {"role": "tool", "tool_call_id": call.id, "content": content}

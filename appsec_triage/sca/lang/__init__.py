@@ -13,7 +13,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .base import Bindings, CallMatch, LanguageRules
+from .base import Bindings, LanguageRules
+from .base import CallMatch as CallMatch
 from .go import GoRules
 from .js import JavaScriptRules
 from .php import PhpRules

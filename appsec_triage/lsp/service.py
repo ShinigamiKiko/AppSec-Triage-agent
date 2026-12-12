@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..config import LSPConfig
 from ..models import Finding
-from .client import Location, LSPClient, uri_to_path
+from .client import Location, LSPClient, path_to_uri, uri_to_path
 
 log = logging.getLogger(__name__)
 
@@ -317,13 +317,13 @@ class LSPService:
 
     def _callers_of(self, client: LSPClient, path: Path, line_no: int, source_line: str) -> list[Location]:
         """Callers via callHierarchy, or references as the fallback."""
-        items = client.incoming_calls(path, line_no, 0)
+        enclosing = self._enclosing_symbol(client, path, line_no)
+        if enclosing is None:
+            return []
+        def_line, character = enclosing
+        items = client.incoming_calls(path, def_line, character)
         via = "callHierarchy"
         if not items:
-            enclosing = self._enclosing_definition(path, line_no)
-            if enclosing is None:
-                return []
-            def_line, character = enclosing
             items = client.references(path, def_line, character)
             via = "references"
 
@@ -335,6 +335,31 @@ class LSPService:
                 loc.call_source = via
                 out.append(loc)
         return out
+
+    def _enclosing_symbol(self, client: LSPClient, path: Path, line_no: int) -> tuple[int, int] | None:
+        """Resolve the smallest containing callable, including methods and lambdas."""
+        reply = client._request("textDocument/documentSymbol", {
+            "textDocument": {"uri": path_to_uri(path, client.path_map)},
+        })
+        candidates = []
+
+        def collect(items):
+            for item in items if isinstance(items, list) else []:
+                area = item.get("range") or (item.get("location") or {}).get("range") or {}
+                first = (area.get("start") or {}).get("line")
+                last = (area.get("end") or {}).get("line")
+                if isinstance(first, int) and isinstance(last, int) and first <= line_no - 1 <= last:
+                    if item.get("kind") in {6, 9, 12}:
+                        position = (item.get("selectionRange") or area).get("start") or {}
+                        candidates.append((last - first, position.get("line", first) + 1,
+                                           position.get("character", 0)))
+                    collect(item.get("children"))
+
+        collect(reply)
+        if not candidates:
+            return None
+        _, line, column = min(candidates)
+        return line, column
 
     def _enclosing_definition(self, path: Path, line_no: int) -> tuple[int, int] | None:
         """Walk up to the `def`/`function` that contains the flagged line."""

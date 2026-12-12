@@ -37,6 +37,22 @@ class SourceResolver:
                     return direct
             except OSError:
                 pass
+        # A scanner's exact repo-relative path has priority over guesses made
+        # by stripping checkout/container prefixes from an unfamiliar path.
+        if not rel.anchor and '..' not in rel.parts:
+            exact = set()
+            for root in self.roots:
+                try:
+                    candidate = (root / rel).resolve()
+                    if candidate.is_relative_to(root) and candidate.is_file():
+                        exact.add(candidate)
+                except OSError:
+                    continue
+            if len(exact) == 1:
+                return exact.pop()
+            if len(exact) > 1:
+                log.warning("ambiguous exact source path %s matched %d roots", file_path, len(exact))
+                return None
         matches: list[Path] = []
         for root in self.roots:
             candidates = [root / rel]
@@ -66,6 +82,21 @@ class SourceResolver:
                 log.debug("cannot read %s: %s", path, exc)
                 self._cache[path] = None
         return self._cache[path]
+
+    def relative_lines(self, file_path: str) -> list[str] | None:
+        """Read an unambiguous repository-relative artifact without suffix matching."""
+        rel = Path(file_path)
+        if rel.anchor or "\\" in file_path or any(p in {"", ".", ".."} for p in file_path.split("/")):
+            return None
+        matches = set()
+        try:
+            for root in self.roots:
+                path = (root / rel).resolve()
+                if path.is_relative_to(root) and path.is_file():
+                    matches.add(path)
+        except (OSError, RuntimeError):
+            return None
+        return self._lines(matches.pop()) if len(matches) == 1 else None
 
     def window(
         self,
